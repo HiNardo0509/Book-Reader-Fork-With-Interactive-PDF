@@ -29,8 +29,7 @@
         <AndroidCreatePackagePerAbi>false</AndroidCreatePackagePerAbi>
         <AndroidEnableAssemblyCompression>false</AndroidEnableAssemblyCompression>
         <AndroidEnableAot>false</AndroidEnableAot>
-        <EmbedAssembliesIntoApk Condition="'$(Configuration)' == 'Debug'">false</EmbedAssembliesIntoApk>
-        <EmbedAssembliesIntoApk Condition="'$(Configuration)' != 'Debug'">true</EmbedAssembliesIntoApk>
+        <EmbedAssembliesIntoApk>true</EmbedAssembliesIntoApk>
         <AndroidUseAssemblyStore>false</AndroidUseAssemblyStore>
 
         <!-- Windows -->
@@ -51,7 +50,6 @@
     </ItemGroup>
 
     <ItemGroup>
-        <!-- App Icon (generates Android mipmaps + iOS/MacCatalyst AppIcon.appiconset) -->
         <MauiIcon Include="Resources\AppIcon\appicon.svg" ForegroundFile="Resources\AppIcon\appiconfg.svg" Color="#512BD4" />
         <MauiSplashScreen Include="Resources\Splash\splash.svg" Color="#512BD4" BaseSize="128,128" />
         <MauiImage Include="Resources\Images\*" />
