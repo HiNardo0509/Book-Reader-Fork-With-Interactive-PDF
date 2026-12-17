@@ -1,0 +1,185 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<ContentPage xmlns="http://schemas.microsoft.com/dotnet/2021/maui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2009/xaml"
+             x:Class="BookViewer.Views.BookIndexPage"
+             BackgroundColor="{AppThemeBinding Light={StaticResource Canvas}, Dark={StaticResource CanvasDark}}">
+
+    <Grid RowDefinitions="Auto,Auto,*,Auto">
+
+        <!-- ================= HEADER ================= -->
+        <VerticalStackLayout Grid.Row="0"
+                             BackgroundColor="{AppThemeBinding Light={StaticResource Surface}, Dark={StaticResource SurfaceDark}}">
+            <Grid Padding="8,8,12,8" ColumnDefinitions="Auto,*,Auto,Auto" ColumnSpacing="6">
+                <Button Grid.Column="0"
+                        Text="‹"
+                        Clicked="OnBackClicked"
+                        Style="{StaticResource IconButton}"
+                        FontSize="26"
+                        Margin="4,0,0,0"/>
+
+                <HorizontalStackLayout Grid.Column="1"
+                                       Spacing="8"
+                                       HorizontalOptions="Center"
+                                       VerticalOptions="Center">
+                    <Label Text="Book Index"
+                           Style="{StaticResource NavTitle}"
+                           VerticalOptions="Center"/>
+
+                    <Border Padding="8,2"
+                            StrokeThickness="0"
+                            StrokeShape="RoundRectangle 10"
+                            BackgroundColor="{AppThemeBinding Light={StaticResource AccentSoft}, Dark={StaticResource AccentSoftDark}}"
+                            VerticalOptions="Center">
+                        <Label x:Name="CountBadge"
+                               Text="0"
+                               FontSize="12"
+                               FontAttributes="Bold"
+                               TextColor="{AppThemeBinding Light={StaticResource Accent}, Dark={StaticResource AccentDark}}"/>
+                    </Border>
+                </HorizontalStackLayout>
+
+                <Button x:Name="IndexRangeButton"
+                        Grid.Column="2"
+                        Text="＋ Index"
+                        Clicked="OnIndexRangeClicked"
+                        Style="{StaticResource PrimaryPill}"
+                        VerticalOptions="Center"/>
+
+                <Button Grid.Column="3"
+                        Text="↻"
+                        Clicked="OnRefreshClicked"
+                        Style="{StaticResource IconButton}"
+                        FontSize="18"
+                        ToolTipProperties.Text="Reload index"/>
+            </Grid>
+            <BoxView Style="{StaticResource DividerLine}"/>
+        </VerticalStackLayout>
+
+        <!-- ================= SEARCH BAR ================= -->
+        <Border Grid.Row="1"
+                Margin="16,12,16,8"
+                Padding="14,0"
+                HeightRequest="44"
+                StrokeThickness="1"
+                Stroke="{AppThemeBinding Light={StaticResource Hairline}, Dark={StaticResource HairlineDark}}"
+                BackgroundColor="{AppThemeBinding Light={StaticResource Surface}, Dark={StaticResource SurfaceDark}}"
+                StrokeShape="RoundRectangle 14">
+            <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="10">
+                <Label Grid.Column="0"
+                       Text="⌕"
+                       FontSize="18"
+                       TextColor="{AppThemeBinding Light={StaticResource TextSecondary}, Dark={StaticResource TextSecondaryDark}}"
+                       VerticalOptions="Center"/>
+
+                <Entry x:Name="SearchEntry"
+                       Grid.Column="1"
+                       Placeholder="Search by book ID or name..."
+                       BackgroundColor="Transparent"
+                       FontSize="15"
+                       VerticalOptions="Center"
+                       TextColor="{AppThemeBinding Light={StaticResource TextPrimary}, Dark={StaticResource TextPrimaryDark}}"
+                       PlaceholderColor="{AppThemeBinding Light={StaticResource TextSecondary}, Dark={StaticResource TextSecondaryDark}}"
+                       TextChanged="OnSearchTextChanged"/>
+
+                <Button Grid.Column="2"
+                        Text="✕"
+                        Clicked="OnClearSearchClicked"
+                        Style="{StaticResource IconButton}"
+                        FontSize="13"
+                        TextColor="{AppThemeBinding Light={StaticResource TextSecondary}, Dark={StaticResource TextSecondaryDark}}"
+                        WidthRequest="28"
+                        HeightRequest="28"
+                        MinimumWidthRequest="28"
+                        MinimumHeightRequest="28"/>
+            </Grid>
+        </Border>
+
+        <!-- ================= INDEX LIST ================= -->
+        <CollectionView x:Name="IndexCollection"
+                        Grid.Row="2"
+                        Margin="16,4,16,8"
+                        SelectionMode="None">
+
+            <CollectionView.ItemsLayout>
+                <LinearItemsLayout Orientation="Vertical" ItemSpacing="8"/>
+            </CollectionView.ItemsLayout>
+
+            <CollectionView.EmptyView>
+                <VerticalStackLayout VerticalOptions="Center"
+                                     HorizontalOptions="Center"
+                                     Spacing="10"
+                                     Padding="32">
+                    <Label Text="No Indexed Books"
+                           FontSize="18"
+                           FontAttributes="Bold"
+                           HorizontalTextAlignment="Center"
+                           TextColor="{AppThemeBinding Light={StaticResource TextPrimary}, Dark={StaticResource TextPrimaryDark}}"/>
+                    <Label Text="Tap ＋ Index above to scan a range of book IDs into book_index.json."
+                           Style="{StaticResource Caption}"
+                           FontSize="14"
+                           HorizontalTextAlignment="Center"/>
+                </VerticalStackLayout>
+            </CollectionView.EmptyView>
+
+            <CollectionView.ItemTemplate>
+                <DataTemplate>
+                    <Border Padding="14,12"
+                            StrokeThickness="1"
+                            Stroke="{AppThemeBinding Light={StaticResource Hairline}, Dark={StaticResource HairlineDark}}"
+                            BackgroundColor="{AppThemeBinding Light={StaticResource Surface}, Dark={StaticResource SurfaceDark}}"
+                            StrokeShape="RoundRectangle 12">
+                        <Border.GestureRecognizers>
+                            <TapGestureRecognizer Tapped="OnEntryTapped"/>
+                        </Border.GestureRecognizers>
+
+                        <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="12">
+                            <Border Grid.Column="0"
+                                    Padding="10,4"
+                                    StrokeThickness="0"
+                                    StrokeShape="RoundRectangle 8"
+                                    VerticalOptions="Center"
+                                    BackgroundColor="{AppThemeBinding Light={StaticResource Elevated}, Dark={StaticResource ElevatedDark}}">
+                                <Label Text="{Binding IdLabel}"
+                                       FontSize="13"
+                                       FontAttributes="Bold"
+                                       TextColor="{AppThemeBinding Light={StaticResource Accent}, Dark={StaticResource AccentDark}}"/>
+                            </Border>
+
+                            <VerticalStackLayout Grid.Column="1"
+                                                 VerticalOptions="Center"
+                                                 Spacing="2">
+                                <Label Text="{Binding Name}"
+                                       FontSize="15"
+                                       FontAttributes="Bold"
+                                       LineBreakMode="TailTruncation"
+                                       MaxLines="2"
+                                       TextColor="{AppThemeBinding Light={StaticResource TextPrimary}, Dark={StaticResource TextPrimaryDark}}"/>
+                                <Label Text="{Binding StatusText}"
+                                       Style="{StaticResource Caption}"
+                                       FontSize="11"/>
+                            </VerticalStackLayout>
+
+                            <Label Grid.Column="2"
+                                   Text="{Binding ActionText}"
+                                   FontSize="12"
+                                   FontAttributes="Bold"
+                                   VerticalOptions="Center"
+                                   TextColor="{AppThemeBinding Light={StaticResource Accent}, Dark={StaticResource AccentDark}}"/>
+                        </Grid>
+                    </Border>
+                </DataTemplate>
+            </CollectionView.ItemTemplate>
+        </CollectionView>
+
+        <!-- ================= STATUS FOOTER ================= -->
+        <VerticalStackLayout Grid.Row="3"
+                             BackgroundColor="{AppThemeBinding Light={StaticResource Surface}, Dark={StaticResource SurfaceDark}}">
+            <BoxView Style="{StaticResource DividerLine}"/>
+            <Label x:Name="StatusLabel"
+                   Text="Ready"
+                   Style="{StaticResource Caption}"
+                   Margin="18,7"
+                   LineBreakMode="TailTruncation"/>
+        </VerticalStackLayout>
+    </Grid>
+</ContentPage>
