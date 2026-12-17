@@ -333,7 +333,7 @@ namespace BookViewer.Views
             if (DeleteSelectedButton != null)
                 DeleteSelectedButton.IsEnabled = hasSelection;
         }
-
+        
         private async void OnMoreActionsClicked(object sender, EventArgs e)
         {
             if (_isBusy) return;
@@ -345,14 +345,49 @@ namespace BookViewer.Views
                 null,
                 selectLabel,
                 "Batch Download Range",
+                "Index Book Range",
                 "Refresh Shelf");
 
             if (action == selectLabel)
                 SetSelectMode(!_isSelectMode);
             else if (action == "Batch Download Range")
                 OnBatchDownloadClicked(sender, e);
+            else if (action == "Index Book Range")
+                OnIndexBooksClicked(sender, e);
             else if (action == "Refresh Shelf")
                 OnRefreshClicked(sender, e);
+        }
+        
+        private async void OnIndexBooksClicked(object sender, EventArgs e)
+        {
+            if (_isBusy) return;
+        
+            var startInput = await DisplayPromptAsync(
+                "Index Books", "Start book number:", "Next", "Cancel", "", -1, Keyboard.Numeric);
+            if (!int.TryParse(startInput?.Trim(), out int startNum) || startNum <= 0)
+                return;
+        
+            var endInput = await DisplayPromptAsync(
+                "Index Books", $"End book number (start: {startNum}):", "Index", "Cancel", "", -1, Keyboard.Numeric);
+            if (!int.TryParse(endInput?.Trim(), out int endNum) || endNum < startNum)
+                return;
+        
+            _isBusy = true;
+            var indexer = new BookIndexService();
+            indexer.OnStatus += (s, msg) => Dispatcher.Dispatch(() => StatusLabel.Text = msg);
+        
+            try
+            {
+                var added = await indexer.IndexRangeAsync(startNum, endNum, skipExisting: true);
+                await DisplayAlert(
+                    "Indexer Complete",
+                    $"Indexed {added.Count} new book(s).\n\nSaved to:\n{indexer.IndexFilePath}",
+                    "OK");
+            }
+            finally
+            {
+                _isBusy = false;
+            }
         }
 
         private void OnExitSelectModeClicked(object sender, EventArgs e)
