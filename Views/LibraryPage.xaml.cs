@@ -344,12 +344,15 @@ namespace BookViewer.Views
                 "Cancel",
                 null,
                 selectLabel,
+                "Browse Book Index",
                 "Batch Download Range",
                 "Index Book Range",
                 "Refresh Shelf");
 
             if (action == selectLabel)
                 SetSelectMode(!_isSelectMode);
+            else if (action == "Browse Book Index")
+                await Navigation.PushAsync(new BookIndexPage());
             else if (action == "Batch Download Range")
                 OnBatchDownloadClicked(sender, e);
             else if (action == "Index Book Range")
