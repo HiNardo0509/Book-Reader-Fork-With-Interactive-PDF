@@ -173,7 +173,7 @@ namespace BookViewer.Services
                     if (includeStudentAnswers && HasClassInHtml(sharedHtml, "tbred"))
                     {
                         stage = $"page {i + 1}: html2pdf answers layer";
-                        string ansHtml = InjectOverlayPdfCss(sharedHtml, htmlWidthPx, htmlHeightPx, pxToPt, targetClass: "tbred");
+                        string ansHtml = InjectOverlayPdfCss(sharedHtml, htmlWidthPx, htmlHeightPx, pxToPt, isNotes: false);
                         answersOverlayBytes = await ConvertHtmlToPdfBytesAsync(ansHtml, pageSize, tempDir, baseUri);
                     }
 
@@ -182,7 +182,7 @@ namespace BookViewer.Services
                     if (includeTeacherNotes && HasClassInHtml(sharedHtml, "tbnote"))
                     {
                         stage = $"page {i + 1}: html2pdf teacher notes layer";
-                        string notesHtml = InjectOverlayPdfCss(sharedHtml, htmlWidthPx, htmlHeightPx, pxToPt, targetClass: "tbnote");
+                        string notesHtml = InjectOverlayPdfCss(sharedHtml, htmlWidthPx, htmlHeightPx, pxToPt, isNotes: true);
                         notesOverlayBytes = await ConvertHtmlToPdfBytesAsync(notesHtml, pageSize, tempDir, baseUri);
                     }
 
