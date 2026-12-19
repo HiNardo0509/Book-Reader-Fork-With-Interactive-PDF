@@ -58,13 +58,24 @@ namespace BookViewer.Services
             public float Height { get; set; } = 28f;
         }
 
+        private sealed class ToggleButtonSpec
+        {
+            public float X { get; set; }
+            public float Y { get; set; }
+            public float Width { get; set; } = 28f;
+            public float Height { get; set; } = 28f;
+        }
+
         private sealed class RenderedPageData
         {
-            public byte[] PdfBytes { get; set; } = Array.Empty<byte>();
+            public byte[] BasePdfBytes { get; set; } = Array.Empty<byte>();
+            public byte[]? AnswersOverlayBytes { get; set; }
+            public byte[]? TeacherNotesOverlayBytes { get; set; }
             public string FilePath { get; set; } = "";
             public List<SvgOverlay> Svgs { get; set; } = new();
             public List<ResourceLinkSpec> WebLinks { get; set; } = new();
             public List<InternalJumpSpec> InternalJumps { get; set; } = new();
+            public List<ToggleButtonSpec> AnswerToggleButtons { get; set; } = new();
         }
 
         public async Task ExportBookAsPdfAsync(
@@ -107,72 +118,84 @@ namespace BookViewer.Services
 
                 const float pxToPt = 0.75f;
                 var renderedPages = new List<RenderedPageData>(totalPages);
+                bool wantAnswersLayer = includeAnswers || includeStudentAnswers;
 
-                // 1. Render each HTML page to its own clean PDF byte array
+                // 1. Render base page + separate transparent overlay PDFs per page
                 for (int i = 0; i < totalPages; i++)
                 {
                     stage = $"page {i + 1}: render html";
-                    OnProgress?.Invoke(this, (int)((i / (double)totalPages) * 85));
+                    OnProgress?.Invoke(this, (int)((i / (double)totalPages) * 80));
 
                     var filePath = pageFiles[i];
                     if (string.IsNullOrWhiteSpace(filePath))
                         continue;
 
-                    string html = await _bookService.BuildPageHtmlForRenderAsync(
+                    string rawHtml = await _bookService.BuildPageHtmlForRenderAsync(
                         filePath, includeAnswers, includeTeacherNotes, includeStudentAnswers) ?? "";
 
-                    var (htmlWidthPx, htmlHeightPx) = ExtractPageDimensions(html);
+                    var (htmlWidthPx, htmlHeightPx) = ExtractPageDimensions(rawHtml);
                     var pageSize = new PageSize(htmlWidthPx * pxToPt, htmlHeightPx * pxToPt);
 
-                    stage = $"page {i + 1}: extract links";
-                    var resourceLinks = await ExtractResourceLinksAsync(filePath, html, pageSize.GetHeight(), pxToPt);
-                    var htmlWebLinks = ExtractHtmlWebLinks(html, pageSize.GetHeight(), pxToPt);
+                    stage = $"page {i + 1}: extract interactivity";
+                    var resourceLinks = await ExtractResourceLinksAsync(filePath, rawHtml, pageSize.GetHeight(), pxToPt);
+                    var htmlWebLinks = ExtractHtmlWebLinks(rawHtml, pageSize.GetHeight(), pxToPt);
                     var allWebLinks = resourceLinks.Concat(htmlWebLinks).ToList();
-                    var internalJumps = ExtractInternalSplitPaneJumps(html, pageSize.GetHeight(), pxToPt);
+                    var internalJumps = ExtractInternalSplitPaneJumps(rawHtml, pageSize.GetHeight(), pxToPt);
+                    var toggleButtons = wantAnswersLayer
+                        ? ExtractAnswerToggleButtons(rawHtml, pageSize.GetHeight(), pxToPt)
+                        : new List<ToggleButtonSpec>();
 
                     stage = $"page {i + 1}: extract svgs";
                     var svgs = includeAnswers
-                        ? ExtractAnswerPositions(html, pageSize.GetHeight(), pxToPt).Svgs
+                        ? ExtractAnswerPositions(rawHtml, pageSize.GetHeight(), pxToPt).Svgs
                         : new List<SvgOverlay>();
 
-                    stage = $"page {i + 1}: prepare html";
-                    html = InjectPdfCss(html, htmlWidthPx, htmlHeightPx, pxToPt, includeTeacherNotes, includeStudentAnswers);
-                    html = await ExtractBase64ImagesAsync(html, tempDir, i);
-                    html = SanitizeUris(html);
-
-                    var fontProvider = await BuildFontProviderAsync(html, tempDir);
-                    var converterProperties = new ConverterProperties();
-                    converterProperties.SetFontProvider(fontProvider);
-                    converterProperties.SetCreateAcroForm(false);
+                    stage = $"page {i + 1}: prepare assets";
+                    string sharedHtml = await ExtractBase64ImagesAsync(rawHtml, tempDir, i);
+                    sharedHtml = SanitizeUris(sharedHtml);
 
                     var pageDir = Path.GetDirectoryName(filePath);
+                    string? baseUri = null;
                     if (!string.IsNullOrWhiteSpace(pageDir) && Directory.Exists(pageDir))
                     {
                         var normalizedDir = pageDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
                                             + Path.DirectorySeparatorChar;
-                        converterProperties.SetBaseUri(new Uri(normalizedDir).AbsoluteUri);
+                        baseUri = new Uri(normalizedDir).AbsoluteUri;
                     }
 
-                    stage = $"page {i + 1}: html2pdf";
-                    byte[] pageBytes;
-                    using (var ms = new MemoryStream())
+                    // Pass A: Clean base workbook page (answers & teacher notes hidden)
+                    stage = $"page {i + 1}: html2pdf base";
+                    string baseHtml = InjectBasePdfCss(sharedHtml, htmlWidthPx, htmlHeightPx, pxToPt, keepRedButtons: wantAnswersLayer);
+                    byte[] baseBytes = await ConvertHtmlToPdfBytesAsync(baseHtml, pageSize, tempDir, baseUri);
+
+                    // Pass B: Transparent overlay for Student Answers (div.tbred)
+                    byte[]? answersOverlayBytes = null;
+                    if (includeStudentAnswers && HasClassInHtml(sharedHtml, "tbred"))
                     {
-                        using (var writer = new PdfWriter(ms))
-                        using (var pdf = new PdfDocument(writer))
-                        {
-                            pdf.SetDefaultPageSize(pageSize);
-                            HtmlConverter.ConvertToPdf(html, pdf, converterProperties);
-                        }
-                        pageBytes = ms.ToArray();
+                        stage = $"page {i + 1}: html2pdf answers layer";
+                        string ansHtml = InjectOverlayPdfCss(sharedHtml, htmlWidthPx, htmlHeightPx, pxToPt, targetClass: "tbred");
+                        answersOverlayBytes = await ConvertHtmlToPdfBytesAsync(ansHtml, pageSize, tempDir, baseUri);
+                    }
+
+                    // Pass C: Transparent overlay for Teacher Notes (div.tbnote)
+                    byte[]? notesOverlayBytes = null;
+                    if (includeTeacherNotes && HasClassInHtml(sharedHtml, "tbnote"))
+                    {
+                        stage = $"page {i + 1}: html2pdf teacher notes layer";
+                        string notesHtml = InjectOverlayPdfCss(sharedHtml, htmlWidthPx, htmlHeightPx, pxToPt, targetClass: "tbnote");
+                        notesOverlayBytes = await ConvertHtmlToPdfBytesAsync(notesHtml, pageSize, tempDir, baseUri);
                     }
 
                     renderedPages.Add(new RenderedPageData
                     {
-                        PdfBytes = pageBytes,
+                        BasePdfBytes = baseBytes,
+                        AnswersOverlayBytes = answersOverlayBytes,
+                        TeacherNotesOverlayBytes = notesOverlayBytes,
                         FilePath = filePath,
                         Svgs = svgs,
                         WebLinks = allWebLinks,
-                        InternalJumps = internalJumps
+                        InternalJumps = internalJumps,
+                        AnswerToggleButtons = toggleButtons
                     });
                 }
 
@@ -182,8 +205,8 @@ namespace BookViewer.Services
                     return;
                 }
 
-                // 2. Merge all pages cleanly into memory first (PdfMerger flushes pages as it writes)
-                OnProgress?.Invoke(this, 90);
+                // 2. Merge all clean base pages into memory first (PdfMerger flushes pages as it writes)
+                OnProgress?.Invoke(this, 85);
                 byte[] mergedBytes;
                 var pageStartNumbers = new List<int>(renderedPages.Count);
 
@@ -200,7 +223,7 @@ namespace BookViewer.Services
                             int startPage = mergedPdf.GetNumberOfPages() + 1;
                             pageStartNumbers.Add(startPage);
 
-                            using var ms = new MemoryStream(renderedPages[i].PdfBytes);
+                            using var ms = new MemoryStream(renderedPages[i].BasePdfBytes);
                             using var reader = new PdfReader(ms);
                             using var sourcePdf = new PdfDocument(reader);
                             int srcPages = sourcePdf.GetNumberOfPages();
@@ -214,27 +237,33 @@ namespace BookViewer.Services
                 }
 
                 // 3. Re-open merged PDF in stamping mode (all pages stay live & unflushed)
-                //    to add toggleable OCG layers, clickable website links, internal jumps, and bookmarks.
-                OnProgress?.Invoke(this, 95);
-                stage = "stamp interactivity";
+                //    to stamp OCG layers, clickable toggle buttons, web links, internal jumps, and bookmarks.
+                OnProgress?.Invoke(this, 92);
+                stage = "stamp interactive layers";
                 using (var readMs = new MemoryStream(mergedBytes))
                 using (var reader = new PdfReader(readMs))
                 using (var outWriter = new PdfWriter(outputPath))
                 using (var stampedPdf = new PdfDocument(reader, outWriter))
                 {
-                    PdfLayer? answerLayer = null;
-                    if (includeAnswers && renderedPages.Any(p => p.Svgs.Count > 0))
+                    bool hasAnyAnswers = renderedPages.Any(p => p.AnswersOverlayBytes != null || p.Svgs.Count > 0);
+                    bool hasAnyNotes = renderedPages.Any(p => p.TeacherNotesOverlayBytes != null);
+
+                    // SetOn(true) = visible on open (can be toggled off in Layers panel or via buttons).
+                    // Change to SetOn(false) if you want Answers / Teacher Notes hidden until toggled on.
+                    PdfLayer? answersLayer = null;
+                    if (wantAnswersLayer && hasAnyAnswers)
                     {
-                        stage = "create answer layer";
-                        try
-                        {
-                            answerLayer = new PdfLayer("Answers", stampedPdf);
-                            answerLayer.SetOn(true);
-                        }
-                        catch
-                        {
-                            answerLayer = null;
-                        }
+                        stage = "create Answers OCG layer";
+                        answersLayer = new PdfLayer("Answers", stampedPdf);
+                        answersLayer.SetOn(true);
+                    }
+
+                    PdfLayer? teacherNotesLayer = null;
+                    if (includeTeacherNotes && hasAnyNotes)
+                    {
+                        stage = "create Teacher Notes OCG layer";
+                        teacherNotesLayer = new PdfLayer("Teacher Notes", stampedPdf);
+                        teacherNotesLayer.SetOn(true);
                     }
 
                     int totalMerged = stampedPdf.GetNumberOfPages();
@@ -246,22 +275,48 @@ namespace BookViewer.Services
                         var page = stampedPdf.GetPage(pageNum);
                         if (page == null) continue;
 
-                        if (includeAnswers && renderedPages[i].Svgs.Count > 0)
+                        var data = renderedPages[i];
+
+                        // Stamp Student Answers text layer (unflattened OCG)
+                        if (data.AnswersOverlayBytes != null && answersLayer != null)
+                        {
+                            stage = $"stamp answers overlay page {pageNum}";
+                            StampPdfOverlayOnLayer(stampedPdf, page, data.AnswersOverlayBytes, answersLayer);
+                        }
+
+                        // Draw Vector SVG answers onto the same Answers OCG layer
+                        if (includeAnswers && data.Svgs.Count > 0)
                         {
                             stage = $"draw svgs page {pageNum}";
-                            DrawSvgOverlaysOnPage(stampedPdf, page, renderedPages[i].Svgs, answerLayer);
+                            DrawSvgOverlaysOnPage(stampedPdf, page, data.Svgs, answersLayer);
                         }
 
-                        if (renderedPages[i].WebLinks.Count > 0)
+                        // Stamp Teacher Notes text layer (unflattened OCG)
+                        if (data.TeacherNotesOverlayBytes != null && teacherNotesLayer != null)
+                        {
+                            stage = $"stamp teacher notes overlay page {pageNum}";
+                            StampPdfOverlayOnLayer(stampedPdf, page, data.TeacherNotesOverlayBytes, teacherNotesLayer);
+                        }
+
+                        // Add clickable in-page toggle buttons for the Answers layer
+                        if (answersLayer != null && data.AnswerToggleButtons.Count > 0)
+                        {
+                            stage = $"add toggle buttons page {pageNum}";
+                            AddOcgToggleAnnotationsToPage(page, data.AnswerToggleButtons, answersLayer);
+                        }
+
+                        // Add clickable website URI annotations
+                        if (data.WebLinks.Count > 0)
                         {
                             stage = $"add web links page {pageNum}";
-                            AddWebLinkAnnotationsToPage(page, renderedPages[i].WebLinks);
+                            AddWebLinkAnnotationsToPage(page, data.WebLinks);
                         }
 
-                        if (renderedPages[i].InternalJumps.Count > 0)
+                        // Add internal page-jump annotations
+                        if (data.InternalJumps.Count > 0)
                         {
                             stage = $"add internal jumps page {pageNum}";
-                            AddInternalJumpAnnotationsToPage(stampedPdf, page, renderedPages[i].InternalJumps, pageStartNumbers);
+                            AddInternalJumpAnnotationsToPage(stampedPdf, page, data.InternalJumps, pageStartNumbers);
                         }
                     }
 
@@ -287,6 +342,129 @@ namespace BookViewer.Services
                 }
                 catch { }
             }
+        }
+
+        private async Task<byte[]> ConvertHtmlToPdfBytesAsync(
+            string html,
+            PageSize pageSize,
+            string tempDir,
+            string? baseUri)
+        {
+            var fontProvider = await BuildFontProviderAsync(html, tempDir);
+            var converterProperties = new ConverterProperties();
+            converterProperties.SetFontProvider(fontProvider);
+            converterProperties.SetCreateAcroForm(false);
+
+            if (!string.IsNullOrWhiteSpace(baseUri))
+            {
+                converterProperties.SetBaseUri(baseUri);
+            }
+
+            using var ms = new MemoryStream();
+            using (var writer = new PdfWriter(ms))
+            using (var pdf = new PdfDocument(writer))
+            {
+                pdf.SetDefaultPageSize(pageSize);
+                HtmlConverter.ConvertToPdf(html, pdf, converterProperties);
+            }
+            return ms.ToArray();
+        }
+
+        private static void StampPdfOverlayOnLayer(
+            PdfDocument destPdf,
+            PdfPage destPage,
+            byte[] overlayPdfBytes,
+            PdfLayer layer)
+        {
+            using var overlayMs = new MemoryStream(overlayPdfBytes);
+            using var overlayReader = new PdfReader(overlayMs);
+            using var overlayPdf = new PdfDocument(overlayReader);
+
+            if (overlayPdf.GetNumberOfPages() == 0) return;
+
+            var srcPage = overlayPdf.GetPage(1);
+            var formXObj = srcPage.CopyAsFormXObject(destPdf);
+
+            var resources = destPage.GetResources() ?? new PdfResources();
+            var canvas = new PdfCanvas(destPage.NewContentStreamAfter(), resources, destPdf);
+            canvas.BeginLayer(layer);
+            canvas.AddXObjectAt(formXObj, 0, 0);
+            canvas.EndLayer();
+            canvas.Release();
+        }
+
+        private static void AddOcgToggleAnnotationsToPage(
+            PdfPage page,
+            List<ToggleButtonSpec> buttons,
+            PdfLayer targetLayer)
+        {
+            var stateArray = new PdfArray();
+            stateArray.Add(new PdfName("Toggle"));
+            stateArray.Add(targetLayer.GetPdfObject());
+
+            var actionDict = new PdfDictionary();
+            actionDict.Put(PdfName.Type, PdfName.Action);
+            actionDict.Put(PdfName.S, new PdfName("SetOCGState"));
+            actionDict.Put(new PdfName("State"), stateArray);
+
+            var toggleAction = new PdfAction(actionDict);
+
+            foreach (var btn in buttons)
+            {
+                var rect = new Rectangle(btn.X, btn.Y, btn.Width, btn.Height);
+                var annot = new PdfLinkAnnotation(rect);
+                annot.SetAction(toggleAction);
+                annot.SetHighlightMode(PdfAnnotation.HIGHLIGHT_INVERT);
+                annot.SetBorder(new PdfArray(new float[] { 0, 0, 0 }));
+                annot.SetContents("Toggle Answers");
+                page.AddAnnotation(annot);
+            }
+        }
+
+        private static bool HasClassInHtml(string html, string className)
+        {
+            return Regex.IsMatch(
+                html,
+                $@"\bclass\s*=\s*[""'][^""']*\b{Regex.Escape(className)}\b[^""']*[""']",
+                RegexOptions.IgnoreCase);
+        }
+
+        private List<ToggleButtonSpec> ExtractAnswerToggleButtons(string html, float pageHeightPt, float pxToPt)
+        {
+            var buttons = new List<ToggleButtonSpec>();
+            var matches = Regex.Matches(
+                html,
+                @"<img\b[^>]*\bclass=['""][^'""]*\bredbtn\b[^'""]*['""][^>]*>",
+                RegexOptions.IgnoreCase);
+
+            foreach (Match m in matches)
+            {
+                var tag = m.Value;
+                float leftPx = 0f, topPx = 0f, widthPx = 28f, heightPx = 28f;
+
+                var lMatch = Regex.Match(tag, @"\bleft\s*:\s*(-?[\d\.]+)px", RegexOptions.IgnoreCase);
+                var tMatch = Regex.Match(tag, @"\btop\s*:\s*(-?[\d\.]+)px", RegexOptions.IgnoreCase);
+                if (!lMatch.Success || !tMatch.Success) continue;
+
+                if (!TryParseFloat(lMatch.Groups[1].Value, out leftPx) ||
+                    !TryParseFloat(tMatch.Groups[1].Value, out topPx))
+                    continue;
+
+                var wMatch = Regex.Match(tag, @"\bwidth\s*(?:=|:)\s*[""']?([\d\.]+)(?:px)?", RegexOptions.IgnoreCase);
+                var hMatch = Regex.Match(tag, @"\bheight\s*(?:=|:)\s*[""']?([\d\.]+)(?:px)?", RegexOptions.IgnoreCase);
+                if (wMatch.Success && TryParseFloat(wMatch.Groups[1].Value, out float w) && w > 0) widthPx = w;
+                if (hMatch.Success && TryParseFloat(hMatch.Groups[1].Value, out float h) && h > 0) heightPx = h;
+
+                buttons.Add(new ToggleButtonSpec
+                {
+                    X = leftPx * pxToPt,
+                    Y = pageHeightPt - ((topPx + heightPx) * pxToPt),
+                    Width = Math.Max(16f, widthPx * pxToPt),
+                    Height = Math.Max(16f, heightPx * pxToPt)
+                });
+            }
+
+            return buttons;
         }
 
         private async Task<List<ResourceLinkSpec>> ExtractResourceLinksAsync(
@@ -1141,6 +1319,16 @@ namespace BookViewer.Services
             var provider = new DefaultFontProvider(false, false, false);
             bool anyRegistered = false;
 
+            if (_extractedFontPath != null && File.Exists(_extractedFontPath))
+            {
+                try
+                {
+                    provider.AddFont(_extractedFontPath);
+                    return provider;
+                }
+                catch { }
+            }
+
             foreach (Match fontFace in Regex.Matches(html, @"@font-face\s*\{[^}]*\}", RegexOptions.IgnoreCase))
             {
                 var base64Match = Regex.Match(fontFace.Value, @"base64,([^""']+)\)", RegexOptions.IgnoreCase);
@@ -1172,16 +1360,19 @@ namespace BookViewer.Services
             return provider;
         }
 
-        private string InjectPdfCss(
+        private static string InjectBasePdfCss(
             string html,
             float widthPx,
             float heightPx,
             float pxToPt,
-            bool includeTeacherNotes,
-            bool includeStudentAnswers)
+            bool keepRedButtons)
         {
             string widthPt = (widthPx * pxToPt).ToString("0.###", CultureInfo.InvariantCulture);
             string heightPt = (heightPx * pxToPt).ToString("0.###", CultureInfo.InvariantCulture);
+
+            string buttonHideSelector = keepRedButtons
+                ? ".hideBtn, img.hideBtn, img.hsgbtn, img.has2btn"
+                : ".hideBtn, img.hideBtn, img.redbtn, img.hsgbtn, img.has2btn";
 
             var css = $@"
 <style>
@@ -1190,35 +1381,54 @@ namespace BookViewer.Services
     .page-container {{ position: relative !important; width: {widthPt}pt !important; height: {heightPt}pt !important; transform: scale(1) !important; transform-origin: top left !important; margin: 0 !important; }}
     img {{ max-width: 100% !important; height: auto !important; }}
 
-    /* HIDE INTERACTIVE BUTTONS AND SVGS FROM PDFHTML */
-    .hideBtn, img.hideBtn, img.redbtn, img.hsgbtn, img.has2btn, svg.tbred {{ display: none !important; visibility: hidden !important; }}
-";
+    /* Base pass: hide answers, teacher notes, SVGs, and non-interactive buttons so they are NOT flattened */
+    {buttonHideSelector}, svg.tbred, div.tbred, div.tbnote, pane.redAnswer {{ display: none !important; visibility: hidden !important; }}
+</style>";
 
-            if (includeStudentAnswers || includeTeacherNotes)
-            {
-                css += @"
-    pane.redAnswer { display: block !important; visibility: visible !important; }
-";
-            }
+            if (html.Contains("<head>", StringComparison.OrdinalIgnoreCase))
+                return Regex.Replace(html, "<head>", "<head>" + css, RegexOptions.IgnoreCase);
+            return css + html;
+        }
 
-            if (includeStudentAnswers)
-            {
-                css += @"
-    div.tbred { display: block !important; visibility: visible !important; color: #E40477 !important; }
-";
-            }
+        private static string InjectOverlayPdfCss(
+            string html,
+            float widthPx,
+            float heightPx,
+            float pxToPt,
+            string targetClass)
+        {
+            string widthPt = (widthPx * pxToPt).ToString("0.###", CultureInfo.InvariantCulture);
+            string heightPt = (heightPx * pxToPt).ToString("0.###", CultureInfo.InvariantCulture);
 
-            if (includeTeacherNotes)
-            {
-                css += @"
-    div.tbnote { display: block !important; visibility: visible !important; color: #E40477 !important; }
-";
-            }
+            var css = $@"
+<style>
+    @page {{ size: {widthPt}pt {heightPt}pt; margin: 0 !important; }}
+    html, body, #rez, .page-container {{
+        margin: 0 !important;
+        padding: 0 !important;
+        width: {widthPt}pt !important;
+        height: {heightPt}pt !important;
+        overflow: visible !important;
+        background: transparent !important;
+        background-color: transparent !important;
+        background-image: none !important;
+    }}
+    .page-container {{ position: relative !important; transform: scale(1) !important; transform-origin: top left !important; }}
 
-            css += "</style>";
+    /* Hide all base content while preserving exact layout coordinates */
+    body * {{ visibility: hidden !important; background-image: none !important; }}
 
-            if (html.Contains("<head>"))
-                return html.Replace("<head>", "<head>" + css);
+    /* Hide SVGs (drawn as vectors directly on the OCG layer) and non-target overlays */
+    svg.tbred, .hideBtn, img.hideBtn, img.redbtn, img.hsgbtn, img.has2btn {{ display: none !important; visibility: hidden !important; }}
+
+    /* Expose only the target layer class */
+    pane.redAnswer {{ display: block !important; }}
+    div.{targetClass} {{ display: block !important; visibility: visible !important; color: #E40477 !important; }}
+    div.{targetClass} * {{ visibility: visible !important; color: #E40477 !important; }}
+</style>";
+
+            if (html.Contains("<head>", StringComparison.OrdinalIgnoreCase))
+                return Regex.Replace(html, "<head>", "<head>" + css, RegexOptions.IgnoreCase);
             return css + html;
         }
 
