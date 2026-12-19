@@ -73,9 +73,19 @@ namespace BookViewer.Services
             public HashSet<string> TargetLinkNames { get; set; } = new(StringComparer.OrdinalIgnoreCase);
         }
 
-        private sealed class RenderedGroupOverlay
+        private sealed class TargetOverlaySpec
         {
-            public InteractiveGroupSpec Group { get; set; } = new();
+            public string UnitKey { get; set; } = "";
+            public HashSet<string> LinkNames { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+            public string? OverlayHtml { get; set; }
+            public List<Rectangle> HtmlCropRects { get; set; } = new();
+            public List<SvgOverlay> Svgs { get; set; } = new();
+        }
+
+        private sealed class RenderedTargetOverlay
+        {
+            public string UnitKey { get; set; } = "";
+            public HashSet<string> LinkNames { get; set; } = new(StringComparer.OrdinalIgnoreCase);
             public byte[]? OverlayPdfBytes { get; set; }
             public List<Rectangle> HtmlCropRects { get; set; } = new();
             public List<SvgOverlay> Svgs { get; set; } = new();
@@ -99,7 +109,8 @@ namespace BookViewer.Services
         private sealed class RenderedPageData
         {
             public byte[] BasePdfBytes { get; set; } = Array.Empty<byte>();
-            public List<RenderedGroupOverlay> GroupOverlays { get; set; } = new();
+            public List<InteractiveGroupSpec> InteractiveGroups { get; set; } = new();
+            public List<RenderedTargetOverlay> TargetOverlays { get; set; } = new();
             public byte[]? FallbackAnswersOverlayBytes { get; set; }
             public List<Rectangle> FallbackAnswerCropRects { get; set; } = new();
             public byte[]? FallbackTeacherNotesOverlayBytes { get; set; }
@@ -174,33 +185,31 @@ namespace BookViewer.Services
                         baseUri = new Uri(normalizedDir).AbsoluteUri;
                     }
 
-                    // Pass A: Clean base page matching PdfExportService(1) layout — ALL enabled buttons render natively in HTML
+                    // Pass A: Clean base page — all enabled buttons render natively in HTML
                     stage = $"page {i + 1}: html2pdf base";
                     string baseHtml = BuildBasePageHtml(
                         sharedHtml, wantAnswers, includeTeacherNotes, htmlWidthPx, htmlHeightPx, pxToPt);
                     byte[] baseBytes = await ConvertHtmlToPdfBytesAsync(baseHtml, pageSize, tempDir, baseUri, pageDir);
 
-                    // Pass B: Per-button tight-cropped answer/note overlays (detects each element's exact box)
-                    var groupOverlays = new List<RenderedGroupOverlay>();
-                    foreach (var grp in interactiveGroups)
+                    // Pass B: Deduplicated per-target answer/note overlays (rendered ONCE per answer, shared by all buttons)
+                    var targetSpecs = BuildTargetOverlaySpecs(
+                        sharedHtml, interactiveGroups, htmlWidthPx, htmlHeightPx, pageSize.GetWidth(), pageSize.GetHeight(), pxToPt);
+
+                    var targetOverlays = new List<RenderedTargetOverlay>(targetSpecs.Count);
+                    foreach (var spec in targetSpecs)
                     {
-                        stage = $"page {i + 1}: html2pdf group {grp.Id}";
-                        var (groupHtml, htmlCropRects, groupSvgs) = BuildGroupOverlayContent(
-                            sharedHtml, grp, htmlWidthPx, htmlHeightPx, pageSize.GetWidth(), pageSize.GetHeight(), pxToPt);
+                        stage = $"page {i + 1}: html2pdf target {spec.UnitKey}";
+                        byte[]? overlayBytes = null;
+                        if (!string.IsNullOrEmpty(spec.OverlayHtml))
+                            overlayBytes = await ConvertHtmlToPdfBytesAsync(spec.OverlayHtml, pageSize, tempDir, baseUri, pageDir);
 
-                        if (string.IsNullOrEmpty(groupHtml) && groupSvgs.Count == 0)
-                            continue;
-
-                        byte[]? groupBytes = null;
-                        if (!string.IsNullOrEmpty(groupHtml))
-                            groupBytes = await ConvertHtmlToPdfBytesAsync(groupHtml, pageSize, tempDir, baseUri, pageDir);
-
-                        groupOverlays.Add(new RenderedGroupOverlay
+                        targetOverlays.Add(new RenderedTargetOverlay
                         {
-                            Group = grp,
-                            OverlayPdfBytes = groupBytes,
-                            HtmlCropRects = htmlCropRects,
-                            Svgs = groupSvgs
+                            UnitKey = spec.UnitKey,
+                            LinkNames = spec.LinkNames,
+                            OverlayPdfBytes = overlayBytes,
+                            HtmlCropRects = spec.HtmlCropRects,
+                            Svgs = spec.Svgs
                         });
                     }
 
@@ -212,8 +221,12 @@ namespace BookViewer.Services
                     var fallbackAnswerSvgs = new List<SvgOverlay>();
                     var fallbackNoteSvgs = new List<SvgOverlay>();
 
-                    bool hasAnswerGroups = groupOverlays.Any(g => !g.Group.IsTeacherNotes);
-                    bool hasNoteGroups = groupOverlays.Any(g => g.Group.IsTeacherNotes);
+                    var renderedLinkNames = new HashSet<string>(
+                        targetOverlays.SelectMany(t => t.LinkNames),
+                        StringComparer.OrdinalIgnoreCase);
+
+                    bool hasAnswerGroups = interactiveGroups.Any(g => !g.IsTeacherNotes && g.TargetLinkNames.Any(renderedLinkNames.Contains));
+                    bool hasNoteGroups = interactiveGroups.Any(g => g.IsTeacherNotes && g.TargetLinkNames.Any(renderedLinkNames.Contains));
 
                     if (wantAnswers && !hasAnswerGroups && (HasClassInHtml(sharedHtml, "tbred") || HasClassInHtml(sharedHtml, "redAnswer")))
                     {
@@ -236,7 +249,8 @@ namespace BookViewer.Services
                     renderedPages.Add(new RenderedPageData
                     {
                         BasePdfBytes = baseBytes,
-                        GroupOverlays = groupOverlays,
+                        InteractiveGroups = interactiveGroups,
+                        TargetOverlays = targetOverlays,
                         FallbackAnswersOverlayBytes = fallbackAnswersBytes,
                         FallbackAnswerCropRects = fallbackAnswerCropRects,
                         FallbackTeacherNotesOverlayBytes = fallbackNotesBytes,
@@ -277,7 +291,7 @@ namespace BookViewer.Services
                     mergedBytes = mergedMs.ToArray();
                 }
 
-                // 3. Stamp tight-cropped answer/note overlays and transparent clickable buttons (same hit-box model as links)
+                // 3. Stamp single-instance tight-cropped overlays and wire all buttons to shared widget names
                 OnProgress?.Invoke(this, 92);
                 stage = "stamp interactive controls";
                 using (var readMs = new MemoryStream(mergedBytes))
@@ -303,19 +317,33 @@ namespace BookViewer.Services
                         var pageRect = page.GetPageSize();
                         var data = renderedPages[i];
 
-                        // A. Tight-cropped per-element overlay widgets FIRST (lowest Z-order; NO full-page blocking layer)
-                        var groupBindings = new List<(InteractiveGroupSpec Group, List<string> FieldNames)>();
-                        for (int g = 0; g < data.GroupOverlays.Count; g++)
+                        // A. Stamp each deduplicated answer/note overlay ONCE (lowest Z-order; NO full-page blocking layer)
+                        var linkNameToFields = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+                        for (int t = 0; t < data.TargetOverlays.Count; t++)
                         {
-                            var go = data.GroupOverlays[g];
-                            stage = $"add tight group widgets page {pageNum} ({go.Group.Id})";
-                            string prefix = $"ov_p{pageNum}_{SanitizeFieldName(go.Group.Id)}_{g}";
+                            var target = data.TargetOverlays[t];
+                            stage = $"add tight target widgets page {pageNum} ({target.UnitKey})";
+                            string prefix = $"ov_p{pageNum}_t{t}";
                             var fieldNames = AddTightOverlayWidgetsForContent(
                                 stampedPdf, page, acroFields, prefix, pageRect,
-                                go.OverlayPdfBytes, go.HtmlCropRects, go.Svgs);
+                                target.OverlayPdfBytes, target.HtmlCropRects, target.Svgs);
 
-                            if (fieldNames.Count > 0)
-                                groupBindings.Add((go.Group, fieldNames));
+                            if (fieldNames.Count == 0) continue;
+
+                            foreach (var linkName in target.LinkNames)
+                            {
+                                if (!linkNameToFields.TryGetValue(linkName, out var list))
+                                {
+                                    list = new List<string>();
+                                    linkNameToFields[linkName] = list;
+                                }
+
+                                foreach (var fn in fieldNames)
+                                {
+                                    if (!list.Contains(fn))
+                                        list.Add(fn);
+                                }
+                            }
                         }
 
                         // B. Fallback tight-cropped overlay widgets (only if unbound answers/notes existed)
@@ -337,12 +365,28 @@ namespace BookViewer.Services
                                 data.FallbackTeacherNotesOverlayBytes, data.FallbackNoteCropRects, data.FallbackNoteSvgs);
                         }
 
-                        // C. Transparent clickable hit-boxes ABOVE overlays over the HTML-rendered button icons (just like resbtn links)
-                        for (int g = 0; g < groupBindings.Count; g++)
+                        // C. Transparent clickable hit-boxes ABOVE overlays — all-answer and individual buttons share the same widgets
+                        for (int g = 0; g < data.InteractiveGroups.Count; g++)
                         {
-                            var (grp, targetFields) = groupBindings[g];
-                            stage = $"add button page {pageNum} ({grp.Id})";
+                            var grp = data.InteractiveGroups[g];
+                            var targetFields = new List<string>();
+                            var seenFields = new HashSet<string>(StringComparer.Ordinal);
 
+                            foreach (var linkName in grp.TargetLinkNames)
+                            {
+                                if (linkNameToFields.TryGetValue(linkName, out var fields))
+                                {
+                                    foreach (var fn in fields)
+                                    {
+                                        if (seenFields.Add(fn))
+                                            targetFields.Add(fn);
+                                    }
+                                }
+                            }
+
+                            if (targetFields.Count == 0) continue;
+
+                            stage = $"add button page {pageNum} ({grp.Id})";
                             float btnX = grp.LeftPx * pxToPt;
                             float btnW = Math.Max(16f, grp.WidthPx * pxToPt);
                             float btnH = Math.Max(16f, grp.HeightPx * pxToPt);
@@ -499,7 +543,7 @@ namespace BookViewer.Services
                 }
             }
 
-            // 2. Tight-cropped SVG overlay widgets drawn directly via DrawSvgPath (proven in PdfExportService(1))
+            // 2. Tight-cropped SVG overlay widgets drawn directly via DrawSvgPath
             if (svgs != null && svgs.Count > 0)
             {
                 var svgItems = new List<(Rectangle Rect, SvgOverlay Shape)>();
@@ -772,16 +816,20 @@ namespace BookViewer.Services
             }
             else
             {
+                // If any linked answer is hidden, show all; if all are already visible, hide all.
                 string arrayLiteral = string.Join(",", targetOverlayFieldNames.Select(n => $"\"{n}\""));
                 js =
                     $"var names = [{arrayLiteral}]; " +
-                    "var show = null; " +
+                    "var anyHidden = false; " +
                     "for (var i = 0; i < names.length; i++) { " +
                     "var f = this.getField(names[i]); " +
-                    "if (f) { " +
-                    "if (show === null) { show = (f.display == display.hidden); } " +
-                    "f.display = show ? display.visible : display.hidden; " +
-                    "} }";
+                    "if (f && f.display == display.hidden) { anyHidden = true; break; } " +
+                    "} " +
+                    "var target = anyHidden ? display.visible : display.hidden; " +
+                    "for (var j = 0; j < names.length; j++) { " +
+                    "var f2 = this.getField(names[j]); " +
+                    "if (f2) { f2.display = target; } " +
+                    "}";
             }
 
             var jsAction = PdfAction.CreateJavaScript(js);
@@ -946,12 +994,16 @@ namespace BookViewer.Services
             var hsgMap = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
             foreach (Match hsgMatch in Regex.Matches(html, @"<hsg\b([^>]*)>([\s\S]*?)</hsg>", RegexOptions.IgnoreCase))
             {
-                string? hsgId = GetHtmlAttr(hsgMatch.Groups[1].Value, "id");
+                string? hsgId = GetHtmlAttr(hsgMatch.Groups[1].Value, "id")?.Trim();
                 if (string.IsNullOrEmpty(hsgId)) continue;
 
                 var links = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (Match ht in Regex.Matches(hsgMatch.Groups[2].Value, @"<hastext\b[^>]*\blinkname\s*=\s*[""']([^""']+)[""']", RegexOptions.IgnoreCase))
-                    links.Add(ht.Groups[1].Value);
+                {
+                    string ln = ht.Groups[1].Value.Trim();
+                    if (!string.IsNullOrEmpty(ln))
+                        links.Add(ln);
+                }
 
                 if (links.Count > 0)
                     hsgMap[hsgId] = links;
@@ -994,15 +1046,15 @@ namespace BookViewer.Services
                     string onclick = GetHtmlAttr(tag, "onclick") ?? "";
                     var mHsg = Regex.Match(onclick, @"CH_toggleHSG\(\s*['""]?([A-Za-z0-9_]+)['""]?\s*\)", RegexOptions.IgnoreCase);
                     string? hsgId = mHsg.Success
-                        ? mHsg.Groups[1].Value
-                        : GetHtmlAttr(tag, "id")?.Replace("_img", "", StringComparison.OrdinalIgnoreCase);
+                        ? mHsg.Groups[1].Value.Trim()
+                        : GetHtmlAttr(tag, "id")?.Replace("_img", "", StringComparison.OrdinalIgnoreCase).Trim();
 
                     if (!string.IsNullOrEmpty(hsgId) && hsgMap.TryGetValue(hsgId, out var linked))
                         targets.UnionWith(linked);
                 }
                 else
                 {
-                    string? linkName = GetHtmlAttr(tag, "linkname") ?? GetHtmlAttr(tag, "id");
+                    string? linkName = (GetHtmlAttr(tag, "linkname") ?? GetHtmlAttr(tag, "id"))?.Trim();
                     if (!string.IsNullOrEmpty(linkName))
                         targets.Add(linkName);
                 }
@@ -1017,7 +1069,7 @@ namespace BookViewer.Services
 
                 groups.Add(new InteractiveGroupSpec
                 {
-                    Id = GetHtmlAttr(tag, "id") ?? $"grp_{groups.Count}",
+                    Id = GetHtmlAttr(tag, "id")?.Trim() ?? $"grp_{groups.Count}",
                     LeftPx = leftPx.Value + tx,
                     TopPx = topPx.Value + ty,
                     WidthPx = explicitW ?? defaultSize,
@@ -1072,7 +1124,6 @@ namespace BookViewer.Services
             float heightPx,
             float pxToPt)
         {
-            // Keep all enabled button <img> tags visible (same as resbtn links); only hide hideBtn or disabled categories
             string processed = Regex.Replace(html, @"<img\b[^>]*>", m =>
             {
                 string tag = m.Value;
@@ -1097,7 +1148,6 @@ namespace BookViewer.Services
             string widthPt = (widthPx * pxToPt).ToString("0.###", CultureInfo.InvariantCulture);
             string heightPt = (heightPx * pxToPt).ToString("0.###", CultureInfo.InvariantCulture);
 
-            // Exact proven base-page CSS from PdfExportService(1): NEVER hide pane.ori or hsg!
             var css = $@"
 <style>
     @page {{ size: {widthPt}pt {heightPt}pt; margin: 0 !important; }}
@@ -1113,63 +1163,70 @@ namespace BookViewer.Services
             return InjectStyleIntoHead(processed, css);
         }
 
-        private (string? OverlayHtml, List<Rectangle> CropRects, List<SvgOverlay> Svgs) BuildGroupOverlayContent(
+        private List<TargetOverlaySpec> BuildTargetOverlaySpecs(
             string html,
-            InteractiveGroupSpec group,
+            List<InteractiveGroupSpec> interactiveGroups,
             float widthPx,
             float heightPx,
             float pageWidthPt,
             float pageHeightPt,
             float pxToPt)
         {
+            var specs = new List<TargetOverlaySpec>();
+            if (interactiveGroups.Count == 0) return specs;
+
             var paneMatch = Regex.Match(
                 html,
                 @"(<pane\b[^>]*\bclass\s*=\s*[""'][^""']*\bredAnswer\b[^""']*[""'][^>]*>)([\s\S]*?)(</pane>)",
                 RegexOptions.IgnoreCase);
 
             if (!paneMatch.Success)
-                return (null, new List<Rectangle>(), new List<SvgOverlay>());
+                return specs;
 
+            // Collect every unique linkName referenced by any button on the page
+            var allLinkNames = interactiveGroups
+                .SelectMany(g => g.TargetLinkNames)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            if (allLinkNames.Count == 0) return specs;
+
+            var linkIsNotesOnly = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+            foreach (var ln in allLinkNames)
+            {
+                bool allNotes = interactiveGroups
+                    .Where(g => g.TargetLinkNames.Contains(ln))
+                    .All(g => g.IsTeacherNotes);
+                linkIsNotesOnly[ln] = allNotes;
+            }
+
+            // Partition pane.redAnswer top-level elements into disjoint atomic units so NO element is ever rendered twice
+            var units = new Dictionary<string, (HashSet<string> LinkNames, List<string> Elements)>(StringComparer.OrdinalIgnoreCase);
             string inner = paneMatch.Groups[2].Value;
-            var defaultColor = group.IsTeacherNotes ? new DeviceRgb(41, 103, 179) : new DeviceRgb(228, 4, 119);
-            var keptHtml = new StringBuilder();
-            var cropRects = new List<Rectangle>();
-            var groupSvgs = new List<SvgOverlay>();
 
             foreach (string element in ExtractTopLevelElements(inner))
             {
-                bool belongsToGroup = group.TargetLinkNames.Any(link =>
-                    Regex.IsMatch(element, $@"\bname\s*=\s*[""']{Regex.Escape(link)}[""']", RegexOptions.IgnoreCase));
+                var matchedLinks = allLinkNames
+                    .Where(link => Regex.IsMatch(element, $@"\bname\s*=\s*[""']{Regex.Escape(link)}[""']", RegexOptions.IgnoreCase))
+                    .OrderBy(l => l, StringComparer.OrdinalIgnoreCase)
+                    .ToList();
 
-                if (!belongsToGroup)
+                if (matchedLinks.Count == 0)
                     continue;
 
-                if (element.IndexOf("<svg", StringComparison.OrdinalIgnoreCase) >= 0)
+                string unitKey = string.Join("|", matchedLinks);
+                if (!units.TryGetValue(unitKey, out var entry))
                 {
-                    groupSvgs.AddRange(ExtractSvgOverlaysFromSnippet(element, pageHeightPt, pxToPt, defaultColor));
+                    entry = (new HashSet<string>(matchedLinks, StringComparer.OrdinalIgnoreCase), new List<string>());
+                    units[unitKey] = entry;
                 }
-
-                // Strip <svg>...</svg> so pdfHTML never dumps mispositioned SVGs at (0, 0)
-                string withoutSvg = Regex.Replace(element, @"<svg\b[^>]*>[\s\S]*?</svg>", "", RegexOptions.IgnoreCase).Trim();
-                if (HasRenderableHtmlContent(withoutSvg))
-                {
-                    string visibleSnippet = Regex.Replace(withoutSvg, @"display\s*:\s*none\s*;?", "", RegexOptions.IgnoreCase);
-                    keptHtml.Append(visibleSnippet);
-                    CollectTightHtmlRects(html, visibleSnippet, 0f, 0f, widthPx, heightPx, pageWidthPt, pageHeightPt, pxToPt, cropRects);
-                }
+                entry.Elements.Add(element);
             }
-
-            if (keptHtml.Length == 0 || cropRects.Count == 0)
-                return (null, new List<Rectangle>(), groupSvgs);
-
-            string filteredHtml = html.Substring(0, paneMatch.Groups[2].Index)
-                + keptHtml
-                + html.Substring(paneMatch.Groups[2].Index + paneMatch.Groups[2].Length);
 
             string widthPt = (widthPx * pxToPt).ToString("0.###", CultureInfo.InvariantCulture);
             string heightPt = (heightPx * pxToPt).ToString("0.###", CultureInfo.InvariantCulture);
 
-            var css = $@"
+            var overlayCss = $@"
 <style>
     @page {{ size: {widthPt}pt {heightPt}pt; margin: 0 !important; }}
     html, body {{ margin: 0 !important; padding: 0 !important; width: {widthPt}pt !important; height: {heightPt}pt !important; overflow: visible !important; background: transparent !important; }}
@@ -1181,7 +1238,59 @@ namespace BookViewer.Services
     div.tbnote, .tbnote {{ display: block !important; visibility: visible !important; color: #E40477 !important; }}
 </style>";
 
-            return (InjectStyleIntoHead(filteredHtml, css), cropRects, groupSvgs);
+            foreach (var kvp in units)
+            {
+                string unitKey = kvp.Key;
+                var (linkNames, elements) = kvp.Value;
+
+                bool isNotes = linkNames.All(ln => linkIsNotesOnly.TryGetValue(ln, out bool n) && n);
+                var defaultColor = isNotes ? new DeviceRgb(41, 103, 179) : new DeviceRgb(228, 4, 119);
+
+                var keptHtml = new StringBuilder();
+                var cropRects = new List<Rectangle>();
+                var unitSvgs = new List<SvgOverlay>();
+
+                foreach (string element in elements)
+                {
+                    if (element.IndexOf("<svg", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        var svgColor = HasClassInHtml(element, "tbnote") ? new DeviceRgb(41, 103, 179) : defaultColor;
+                        unitSvgs.AddRange(ExtractSvgOverlaysFromSnippet(element, pageHeightPt, pxToPt, svgColor));
+                    }
+
+                    // Strip <svg>...</svg> so pdfHTML never dumps mispositioned SVGs at (0, 0)
+                    string withoutSvg = Regex.Replace(element, @"<svg\b[^>]*>[\s\S]*?</svg>", "", RegexOptions.IgnoreCase).Trim();
+                    if (HasRenderableHtmlContent(withoutSvg))
+                    {
+                        string visibleSnippet = Regex.Replace(withoutSvg, @"display\s*:\s*none\s*;?", "", RegexOptions.IgnoreCase);
+                        keptHtml.Append(visibleSnippet);
+                        CollectTightHtmlRects(html, visibleSnippet, 0f, 0f, widthPx, heightPx, pageWidthPt, pageHeightPt, pxToPt, cropRects);
+                    }
+                }
+
+                string? overlayHtml = null;
+                if (keptHtml.Length > 0 && cropRects.Count > 0)
+                {
+                    string filteredHtml = html.Substring(0, paneMatch.Groups[2].Index)
+                        + keptHtml
+                        + html.Substring(paneMatch.Groups[2].Index + paneMatch.Groups[2].Length);
+                    overlayHtml = InjectStyleIntoHead(filteredHtml, overlayCss);
+                }
+
+                if (overlayHtml != null || unitSvgs.Count > 0)
+                {
+                    specs.Add(new TargetOverlaySpec
+                    {
+                        UnitKey = unitKey,
+                        LinkNames = linkNames,
+                        OverlayHtml = overlayHtml,
+                        HtmlCropRects = cropRects,
+                        Svgs = unitSvgs
+                    });
+                }
+            }
+
+            return specs;
         }
 
         private static List<Rectangle> ExtractFallbackHtmlCropRects(
@@ -2163,7 +2272,7 @@ namespace BookViewer.Services
 
         private async Task<string> ExtractDataUriImagesAsync(string html, string tempDir, int pageIndex)
         {
-            // Decode any incoming base64 data URIs from source HTML into temp files for pdfHTML (same as PdfExportService(1))
+            // Decode any incoming base64 data URIs from source HTML into temp files for pdfHTML
             foreach (Match match in Regex.Matches(html, @"src=([""'])(data:image/([^;]+);base64,([^""']+))\1", RegexOptions.IgnoreCase))
             {
                 string ext = match.Groups[3].Value.ToLowerInvariant() switch
