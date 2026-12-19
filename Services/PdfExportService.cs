@@ -22,6 +22,7 @@ using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using System.Xml;
 using Path = System.IO.Path;
+using Color = iText.Kernel.Colors.Color;
 
 namespace BookViewer.Services
 {
