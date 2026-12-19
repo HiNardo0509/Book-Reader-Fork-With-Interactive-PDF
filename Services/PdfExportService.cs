@@ -13,7 +13,6 @@ using iText.Kernel.Pdf.Xobject;
 using iText.Kernel.Utils;
 using iText.Layout.Font;
 using iText.Svg.Converter;
-using iText.Svg.Processors.Impl;
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -82,6 +81,7 @@ namespace BookViewer.Services
         {
             public InteractiveGroupSpec Group { get; set; } = new();
             public byte[]? OverlayPdfBytes { get; set; }
+            public List<Rectangle> HtmlCropRects { get; set; } = new();
             public List<SvgOverlay> Svgs { get; set; } = new();
         }
 
@@ -106,7 +106,9 @@ namespace BookViewer.Services
             public byte[] BasePdfBytes { get; set; } = Array.Empty<byte>();
             public List<RenderedGroupOverlay> GroupOverlays { get; set; } = new();
             public byte[]? FallbackAnswersOverlayBytes { get; set; }
+            public List<Rectangle> FallbackAnswerCropRects { get; set; } = new();
             public byte[]? FallbackTeacherNotesOverlayBytes { get; set; }
+            public List<Rectangle> FallbackNoteCropRects { get; set; } = new();
             public string FilePath { get; set; } = "";
             public List<SvgOverlay> FallbackAnswerSvgs { get; set; } = new();
             public List<SvgOverlay> FallbackNoteSvgs { get; set; } = new();
@@ -182,13 +184,13 @@ namespace BookViewer.Services
                     string baseHtml = BuildBasePageHtml(sharedHtml, interactiveGroups, htmlWidthPx, htmlHeightPx, pxToPt);
                     byte[] baseBytes = await ConvertHtmlToPdfBytesAsync(baseHtml, pageSize, tempDir, baseUri, pageDir);
 
-                    // Pass B: Per-button 1:1 interactive group overlays (HTML text via pdfHTML + SVGs via SvgConverter / canvas)
+                    // Pass B: Per-button 1:1 interactive group overlays + tight per-element bounding boxes
                     var groupOverlays = new List<RenderedGroupOverlay>();
                     foreach (var grp in interactiveGroups)
                     {
                         stage = $"page {i + 1}: html2pdf group {grp.Id}";
-                        var (groupHtml, groupSvgs) = BuildGroupOverlayContent(
-                            sharedHtml, grp, htmlWidthPx, htmlHeightPx, pageSize.GetHeight(), pxToPt);
+                        var (groupHtml, htmlCropRects, groupSvgs) = BuildGroupOverlayContent(
+                            sharedHtml, grp, htmlWidthPx, htmlHeightPx, pageSize.GetWidth(), pageSize.GetHeight(), pxToPt);
 
                         if (string.IsNullOrEmpty(groupHtml) && groupSvgs.Count == 0)
                             continue;
@@ -201,13 +203,16 @@ namespace BookViewer.Services
                         {
                             Group = grp,
                             OverlayPdfBytes = groupBytes,
+                            HtmlCropRects = htmlCropRects,
                             Svgs = groupSvgs
                         });
                     }
 
-                    // Pass C: Fallback page-wide overlays ONLY if a page has answers/notes with zero native trigger icons
+                    // Pass C: Fallback page-wide overlays ONLY if a page has unbound answers/notes with zero native trigger icons
                     byte[]? fallbackAnswersBytes = null;
+                    var fallbackAnswerCropRects = new List<Rectangle>();
                     byte[]? fallbackNotesBytes = null;
+                    var fallbackNoteCropRects = new List<Rectangle>();
                     var fallbackAnswerSvgs = new List<SvgOverlay>();
                     var fallbackNoteSvgs = new List<SvgOverlay>();
 
@@ -218,6 +223,7 @@ namespace BookViewer.Services
                     {
                         stage = $"page {i + 1}: html2pdf fallback answers overlay";
                         fallbackAnswerSvgs = ExtractSvgOverlaysFromHtml(sharedHtml, "tbred", pageSize.GetHeight(), pxToPt, new DeviceRgb(207, 0, 92));
+                        fallbackAnswerCropRects = ExtractFallbackHtmlCropRects(sharedHtml, isNotes: false, htmlWidthPx, htmlHeightPx, pageSize.GetWidth(), pageSize.GetHeight(), pxToPt);
                         string ansHtml = InjectFallbackOverlayPdfCss(sharedHtml, htmlWidthPx, htmlHeightPx, pxToPt, isNotes: false);
                         fallbackAnswersBytes = await ConvertHtmlToPdfBytesAsync(ansHtml, pageSize, tempDir, baseUri, pageDir);
                     }
@@ -226,6 +232,7 @@ namespace BookViewer.Services
                     {
                         stage = $"page {i + 1}: html2pdf fallback notes overlay";
                         fallbackNoteSvgs = ExtractSvgOverlaysFromHtml(sharedHtml, "tbnote", pageSize.GetHeight(), pxToPt, new DeviceRgb(41, 103, 179));
+                        fallbackNoteCropRects = ExtractFallbackHtmlCropRects(sharedHtml, isNotes: true, htmlWidthPx, htmlHeightPx, pageSize.GetWidth(), pageSize.GetHeight(), pxToPt);
                         string notesHtml = InjectFallbackOverlayPdfCss(sharedHtml, htmlWidthPx, htmlHeightPx, pxToPt, isNotes: true);
                         fallbackNotesBytes = await ConvertHtmlToPdfBytesAsync(notesHtml, pageSize, tempDir, baseUri, pageDir);
                     }
@@ -235,7 +242,9 @@ namespace BookViewer.Services
                         BasePdfBytes = baseBytes,
                         GroupOverlays = groupOverlays,
                         FallbackAnswersOverlayBytes = fallbackAnswersBytes,
+                        FallbackAnswerCropRects = fallbackAnswerCropRects,
                         FallbackTeacherNotesOverlayBytes = fallbackNotesBytes,
+                        FallbackNoteCropRects = fallbackNoteCropRects,
                         FilePath = filePath,
                         FallbackAnswerSvgs = fallbackAnswerSvgs,
                         FallbackNoteSvgs = fallbackNoteSvgs,
@@ -272,7 +281,7 @@ namespace BookViewer.Services
                     mergedBytes = mergedMs.ToArray();
                 }
 
-                // 3. Re-open in stamping mode and add Chrome + Acrobat compatible AcroForm widgets & built-in SVG buttons
+                // 3. Re-open in stamping mode and add tight-cropped overlay widgets + built-in SVG buttons
                 OnProgress?.Invoke(this, 92);
                 stage = "stamp interactive controls";
                 using (var readMs = new MemoryStream(mergedBytes))
@@ -299,43 +308,44 @@ namespace BookViewer.Services
                         var pageRect = page.GetPageSize();
                         var data = renderedPages[i];
 
-                        // A. Per-button overlay widgets FIRST (underneath clickable buttons in Z-order)
-                        var groupBindings = new List<(InteractiveGroupSpec Group, string FieldName)>();
+                        // A. Tight-cropped per-element overlay widgets FIRST (lowest Z-order; NO full-page layer!)
+                        var groupBindings = new List<(InteractiveGroupSpec Group, List<string> FieldNames)>();
                         for (int g = 0; g < data.GroupOverlays.Count; g++)
                         {
                             var go = data.GroupOverlays[g];
-                            stage = $"add group widget page {pageNum} ({go.Group.Id})";
-                            string fieldName = $"ov_p{pageNum}_{SanitizeFieldName(go.Group.Id)}_{g}";
-                            var xObj = BuildCombinedOverlayXObject(stampedPdf, pageRect, go.OverlayPdfBytes, go.Svgs);
-                            AddOverlayWidgetField(stampedPdf, page, acroFields, fieldName, pageRect, xObj, startVisible: false);
-                            groupBindings.Add((go.Group, fieldName));
+                            stage = $"add tight group widgets page {pageNum} ({go.Group.Id})";
+                            string prefix = $"ov_p{pageNum}_{SanitizeFieldName(go.Group.Id)}_{g}";
+                            var fieldNames = AddTightOverlayWidgetsForContent(
+                                stampedPdf, page, acroFields, prefix, pageRect,
+                                go.OverlayPdfBytes, go.HtmlCropRects, go.Svgs);
+
+                            if (fieldNames.Count > 0)
+                                groupBindings.Add((go.Group, fieldNames));
                         }
 
-                        // B. Fallback page-wide overlay widgets (only if unbound answers/notes existed)
-                        bool hasFallbackAnswers = wantAnswers && (data.FallbackAnswersOverlayBytes != null || data.FallbackAnswerSvgs.Count > 0);
-                        bool hasFallbackNotes = includeTeacherNotes && (data.FallbackTeacherNotesOverlayBytes != null || data.FallbackNoteSvgs.Count > 0);
-
-                        string fallbackAnsField = $"ans_overlay_p{pageNum}";
-                        string fallbackNotesField = $"notes_overlay_p{pageNum}";
-
-                        if (hasFallbackAnswers)
+                        // B. Fallback tight-cropped overlay widgets (only if unbound answers/notes existed)
+                        var fallbackAnsFields = new List<string>();
+                        if (wantAnswers && (data.FallbackAnswersOverlayBytes != null || data.FallbackAnswerSvgs.Count > 0))
                         {
-                            stage = $"add fallback answers widget page {pageNum}";
-                            var ansXObj = BuildCombinedOverlayXObject(stampedPdf, pageRect, data.FallbackAnswersOverlayBytes, data.FallbackAnswerSvgs);
-                            AddOverlayWidgetField(stampedPdf, page, acroFields, fallbackAnsField, pageRect, ansXObj, startVisible: false);
+                            stage = $"add fallback answers widgets page {pageNum}";
+                            fallbackAnsFields = AddTightOverlayWidgetsForContent(
+                                stampedPdf, page, acroFields, $"ans_ov_p{pageNum}", pageRect,
+                                data.FallbackAnswersOverlayBytes, data.FallbackAnswerCropRects, data.FallbackAnswerSvgs);
                         }
 
-                        if (hasFallbackNotes)
+                        var fallbackNotesFields = new List<string>();
+                        if (includeTeacherNotes && (data.FallbackTeacherNotesOverlayBytes != null || data.FallbackNoteSvgs.Count > 0))
                         {
-                            stage = $"add fallback notes widget page {pageNum}";
-                            var notesXObj = BuildCombinedOverlayXObject(stampedPdf, pageRect, data.FallbackTeacherNotesOverlayBytes, data.FallbackNoteSvgs);
-                            AddOverlayWidgetField(stampedPdf, page, acroFields, fallbackNotesField, pageRect, notesXObj, startVisible: false);
+                            stage = $"add fallback notes widgets page {pageNum}";
+                            fallbackNotesFields = AddTightOverlayWidgetsForContent(
+                                stampedPdf, page, acroFields, $"notes_ov_p{pageNum}", pageRect,
+                                data.FallbackTeacherNotesOverlayBytes, data.FallbackNoteCropRects, data.FallbackNoteSvgs);
                         }
 
-                        // C. Clickable buttons using the book's built-in SVG files directly (no custom circles)
+                        // C. Clickable buttons ABOVE overlays using the book's built-in SVG files directly
                         for (int g = 0; g < groupBindings.Count; g++)
                         {
-                            var (grp, targetField) = groupBindings[g];
+                            var (grp, targetFields) = groupBindings[g];
                             stage = $"add button page {pageNum} ({grp.Id})";
 
                             float btnX = grp.LeftPx * pxToPt;
@@ -357,7 +367,7 @@ namespace BookViewer.Services
                                     $"btn_p{pageNum}_{SanitizeFieldName(grp.Id)}_{g}",
                                     btnRect,
                                     builtInSvgXObj,
-                                    targetField);
+                                    targetFields);
                             }
                             else
                             {
@@ -365,7 +375,7 @@ namespace BookViewer.Services
                                     stampedPdf, page, acroFields,
                                     $"btn_p{pageNum}_{SanitizeFieldName(grp.Id)}_{g}",
                                     btnRect,
-                                    targetField);
+                                    targetFields);
                             }
                         }
 
@@ -375,7 +385,7 @@ namespace BookViewer.Services
                         float cursorRight = pageRect.GetRight() - btnMargin;
                         float btnYTop = pageRect.GetTop() - btnHeight - btnMargin;
 
-                        if (hasFallbackNotes)
+                        if (fallbackNotesFields.Count > 0)
                         {
                             float btnWidth = 84f;
                             cursorRight -= btnWidth;
@@ -383,11 +393,11 @@ namespace BookViewer.Services
                                 stampedPdf, page, acroFields,
                                 $"btn_toggle_notes_p{pageNum}", "Notes",
                                 new Rectangle(cursorRight, btnYTop, btnWidth, btnHeight),
-                                blue, buttonFont, fallbackNotesField);
+                                blue, buttonFont, fallbackNotesFields);
                             cursorRight -= 8f;
                         }
 
-                        if (hasFallbackAnswers)
+                        if (fallbackAnsFields.Count > 0)
                         {
                             float btnWidth = 92f;
                             cursorRight -= btnWidth;
@@ -395,10 +405,10 @@ namespace BookViewer.Services
                                 stampedPdf, page, acroFields,
                                 $"btn_toggle_ans_p{pageNum}", "Answers",
                                 new Rectangle(cursorRight, btnYTop, btnWidth, btnHeight),
-                                magenta, buttonFont, fallbackAnsField);
+                                magenta, buttonFont, fallbackAnsFields);
                         }
 
-                        // E. Clickable website links & internal page jumps
+                        // E. Clickable website links & internal page jumps LAST (always clickable on top)
                         if (data.WebLinks.Count > 0)
                         {
                             stage = $"add web links page {pageNum}";
@@ -431,7 +441,7 @@ namespace BookViewer.Services
         }
 
         // -------------------------------------------------------------------------
-        // AcroForm & Interactive Widgets
+        // AcroForm & Tight-Cropped Interactive Widgets
         // -------------------------------------------------------------------------
 
         private static PdfArray EnsureAcroForm(PdfDocument pdf, PdfFont defaultFont)
@@ -502,66 +512,195 @@ namespace BookViewer.Services
             }
         }
 
-        private PdfFormXObject BuildCombinedOverlayXObject(
+        private List<string> AddTightOverlayWidgetsForContent(
             PdfDocument destPdf,
+            PdfPage page,
+            PdfArray acroFields,
+            string fieldPrefix,
             Rectangle pageRect,
             byte[]? overlayPdfBytes,
-            List<SvgOverlay>? svgs)
+            List<Rectangle> htmlCropRects,
+            List<SvgOverlay> svgs)
         {
-            var combined = new PdfFormXObject(new Rectangle(0, 0, pageRect.GetWidth(), pageRect.GetHeight()));
-            var canvas = new PdfCanvas(combined, destPdf);
+            var createdFieldNames = new List<string>();
+            float pageW = pageRect.GetWidth();
+            float pageH = pageRect.GetHeight();
+            int partIndex = 0;
 
+            // 1. Tight-cropped HTML text/box widgets (one small widget per disjoint element, NOT pageRect)
             if (overlayPdfBytes != null && overlayPdfBytes.Length > 0)
             {
+                var cropTargets = htmlCropRects.Count > 0
+                    ? MergeOverlappingRects(htmlCropRects.Select(r => ClampRectToPage(r, pageW, pageH)).Where(r => r != null).Cast<Rectangle>().ToList(), gapPt: 2f)
+                    : new List<Rectangle> { new Rectangle(0, 0, pageW, pageH) }; // Only when element had zero detectable coordinates
+
                 using var overlayMs = new MemoryStream(overlayPdfBytes);
                 using var overlayReader = new PdfReader(overlayMs);
                 using var overlayPdf = new PdfDocument(overlayReader);
                 if (overlayPdf.GetNumberOfPages() > 0)
                 {
                     var srcForm = overlayPdf.GetPage(1).CopyAsFormXObject(destPdf);
-                    canvas.AddXObjectAt(srcForm, 0, 0);
+                    foreach (var cropRect in cropTargets)
+                    {
+                        var cropped = new PdfFormXObject(new Rectangle(0, 0, cropRect.GetWidth(), cropRect.GetHeight()));
+                        var canvas = new PdfCanvas(cropped, destPdf);
+                        // Form XObject BBox naturally clips outside cropRect, and (-cropX, -cropY) aligns content 1:1
+                        canvas.AddXObjectAt(srcForm, -cropRect.GetX(), -cropRect.GetY());
+                        canvas.Release();
+                        cropped.MakeIndirect(destPdf);
+
+                        string fieldName = $"{fieldPrefix}_h{partIndex++}";
+                        AddOverlayWidgetField(destPdf, page, acroFields, fieldName, cropRect, cropped, startVisible: false);
+                        createdFieldNames.Add(fieldName);
+                    }
                 }
             }
 
+            // 2. Tight-cropped SVG overlay widgets (strictly sized to each shape + stroke padding)
             if (svgs != null && svgs.Count > 0)
             {
+                var svgItems = new List<(Rectangle Rect, SvgOverlay Shape)>();
                 foreach (var shape in svgs)
                 {
-                    bool drewWithSvgConverter = false;
+                    float pad = Math.Max(3f, shape.StrokeWidth + 1.5f);
+                    var rawRect = new Rectangle(shape.X - pad, shape.Y - pad, shape.W + pad * 2f, shape.H + pad * 2f);
+                    var clamped = ClampRectToPage(rawRect, pageW, pageH);
+                    if (clamped != null)
+                        svgItems.Add((clamped, shape));
+                }
 
-                    if (!string.IsNullOrWhiteSpace(shape.RawSvgMarkup))
+                // Group overlapping SVGs from the same button into one tight widget so strokes aren't doubled
+                var svgClusters = ClusterOverlappingItems(svgItems, gapPt: 2f);
+                foreach (var cluster in svgClusters)
+                {
+                    var cropRect = cluster.Bounds;
+                    var svgXObjCombined = new PdfFormXObject(new Rectangle(0, 0, cropRect.GetWidth(), cropRect.GetHeight()));
+                    var canvas = new PdfCanvas(svgXObjCombined, destPdf);
+
+                    foreach (var shape in cluster.Shapes)
                     {
-                        try
+                        float localX = shape.X - cropRect.GetX();
+                        float localY = shape.Y - cropRect.GetY();
+                        bool drewWithSvgConverter = false;
+
+                        if (!string.IsNullOrWhiteSpace(shape.RawSvgMarkup))
                         {
-                            using var svgStream = new MemoryStream(Encoding.UTF8.GetBytes(shape.RawSvgMarkup));
-                            PdfFormXObject svgXObj = SvgConverter.ConvertToXObject(svgStream, destPdf);
+                            try
+                            {
+                                using var svgStream = new MemoryStream(Encoding.UTF8.GetBytes(shape.RawSvgMarkup));
+                                PdfFormXObject svgXObj = SvgConverter.ConvertToXObject(svgStream, destPdf);
+                                canvas.SaveState();
+                                canvas.AddXObjectFittedIntoRectangle(svgXObj, new Rectangle(localX, localY, shape.W, shape.H));
+                                canvas.RestoreState();
+                                drewWithSvgConverter = true;
+                            }
+                            catch
+                            {
+                                drewWithSvgConverter = false;
+                            }
+                        }
+
+                        if (!drewWithSvgConverter && shape.PathDs.Count > 0)
+                        {
                             canvas.SaveState();
-                            canvas.AddXObjectFittedIntoRectangle(svgXObj, new Rectangle(shape.X, shape.Y, shape.W, shape.H));
+                            canvas.SetStrokeColor(shape.StrokeColor);
+                            canvas.SetLineWidth(shape.StrokeWidth);
+                            foreach (var pathD in shape.PathDs)
+                                DrawSvgPath(canvas, shape, pathD, -cropRect.GetX(), -cropRect.GetY());
+                            canvas.Stroke();
                             canvas.RestoreState();
-                            drewWithSvgConverter = true;
-                        }
-                        catch
-                        {
-                            drewWithSvgConverter = false;
                         }
                     }
 
-                    if (!drewWithSvgConverter && shape.PathDs.Count > 0)
-                    {
-                        canvas.SaveState();
-                        canvas.SetStrokeColor(shape.StrokeColor);
-                        canvas.SetLineWidth(shape.StrokeWidth);
-                        foreach (var pathD in shape.PathDs)
-                            DrawSvgPath(canvas, shape, pathD);
-                        canvas.Stroke();
-                        canvas.RestoreState();
-                    }
+                    canvas.Release();
+                    svgXObjCombined.MakeIndirect(destPdf);
+
+                    string fieldName = $"{fieldPrefix}_s{partIndex++}";
+                    AddOverlayWidgetField(destPdf, page, acroFields, fieldName, cropRect, svgXObjCombined, startVisible: false);
+                    createdFieldNames.Add(fieldName);
                 }
             }
 
-            canvas.Release();
-            combined.MakeIndirect(destPdf);
-            return combined;
+            return createdFieldNames;
+        }
+
+        private static Rectangle? ClampRectToPage(Rectangle rect, float pageW, float pageH)
+        {
+            float x1 = Math.Clamp(rect.GetX(), 0f, pageW);
+            float y1 = Math.Clamp(rect.GetY(), 0f, pageH);
+            float x2 = Math.Clamp(rect.GetX() + rect.GetWidth(), 0f, pageW);
+            float y2 = Math.Clamp(rect.GetY() + rect.GetHeight(), 0f, pageH);
+            float w = x2 - x1;
+            float h = y2 - y1;
+            if (w <= 0.5f || h <= 0.5f) return null;
+            return new Rectangle(x1, y1, w, h);
+        }
+
+        private static bool RectsTouchOrOverlap(Rectangle a, Rectangle b, float gap) =>
+            !(a.GetRight() + gap < b.GetLeft() ||
+              b.GetRight() + gap < a.GetLeft() ||
+              a.GetTop() + gap < b.GetBottom() ||
+              b.GetTop() + gap < a.GetBottom());
+
+        private static Rectangle UnionRect(Rectangle a, Rectangle b)
+        {
+            float x1 = Math.Min(a.GetLeft(), b.GetLeft());
+            float y1 = Math.Min(a.GetBottom(), b.GetBottom());
+            float x2 = Math.Max(a.GetRight(), b.GetRight());
+            float y2 = Math.Max(a.GetTop(), b.GetTop());
+            return new Rectangle(x1, y1, x2 - x1, y2 - y1);
+        }
+
+        private static List<Rectangle> MergeOverlappingRects(List<Rectangle> rects, float gapPt)
+        {
+            var merged = new List<Rectangle>(rects);
+            bool changed = true;
+            while (changed)
+            {
+                changed = false;
+                for (int i = 0; i < merged.Count && !changed; i++)
+                {
+                    for (int j = i + 1; j < merged.Count; j++)
+                    {
+                        if (RectsTouchOrOverlap(merged[i], merged[j], gapPt))
+                        {
+                            merged[i] = UnionRect(merged[i], merged[j]);
+                            merged.RemoveAt(j);
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            return merged;
+        }
+
+        private static List<(Rectangle Bounds, List<SvgOverlay> Shapes)> ClusterOverlappingItems(
+            List<(Rectangle Rect, SvgOverlay Shape)> items,
+            float gapPt)
+        {
+            var clusters = items.Select(it => (Bounds: it.Rect, Shapes: new List<SvgOverlay> { it.Shape })).ToList();
+            bool changed = true;
+            while (changed)
+            {
+                changed = false;
+                for (int i = 0; i < clusters.Count && !changed; i++)
+                {
+                    for (int j = i + 1; j < clusters.Count; j++)
+                    {
+                        if (RectsTouchOrOverlap(clusters[i].Bounds, clusters[j].Bounds, gapPt))
+                        {
+                            var combinedShapes = clusters[i].Shapes;
+                            combinedShapes.AddRange(clusters[j].Shapes);
+                            clusters[i] = (UnionRect(clusters[i].Bounds, clusters[j].Bounds), combinedShapes);
+                            clusters.RemoveAt(j);
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            return clusters;
         }
 
         private static void AddOverlayWidgetField(
@@ -603,7 +742,7 @@ namespace BookViewer.Services
             string fieldName,
             Rectangle rect,
             PdfFormXObject svgXObj,
-            string targetOverlayFieldName)
+            IReadOnlyList<string> targetOverlayFieldNames)
         {
             float w = rect.GetWidth();
             float h = rect.GetHeight();
@@ -633,7 +772,7 @@ namespace BookViewer.Services
             ap.Put(PdfName.N, normalAp.GetPdfObject().GetIndirectReference());
             dict.Put(PdfName.AP, ap);
 
-            AttachToggleJavaScript(pdf, dict, targetOverlayFieldName);
+            AttachToggleJavaScript(pdf, dict, targetOverlayFieldNames);
 
             page.AddAnnotation(widget);
             acroFields.Add(dict.GetIndirectReference());
@@ -661,7 +800,7 @@ namespace BookViewer.Services
             PdfArray acroFields,
             string fieldName,
             Rectangle rect,
-            string targetOverlayFieldName)
+            IReadOnlyList<string> targetOverlayFieldNames)
         {
             var emptyAp = new PdfFormXObject(new Rectangle(0, 0, rect.GetWidth(), rect.GetHeight()));
             emptyAp.MakeIndirect(pdf);
@@ -681,7 +820,7 @@ namespace BookViewer.Services
             ap.Put(PdfName.N, emptyAp.GetPdfObject().GetIndirectReference());
             dict.Put(PdfName.AP, ap);
 
-            AttachToggleJavaScript(pdf, dict, targetOverlayFieldName);
+            AttachToggleJavaScript(pdf, dict, targetOverlayFieldNames);
 
             page.AddAnnotation(widget);
             acroFields.Add(dict.GetIndirectReference());
@@ -696,7 +835,7 @@ namespace BookViewer.Services
             Rectangle rect,
             Color bgColor,
             PdfFont font,
-            string targetOverlayFieldName)
+            IReadOnlyList<string> targetOverlayFieldNames)
         {
             float w = rect.GetWidth();
             float h = rect.GetHeight();
@@ -743,17 +882,39 @@ namespace BookViewer.Services
             ap.Put(PdfName.N, normalAp.GetPdfObject().GetIndirectReference());
             dict.Put(PdfName.AP, ap);
 
-            AttachToggleJavaScript(pdf, dict, targetOverlayFieldName);
+            AttachToggleJavaScript(pdf, dict, targetOverlayFieldNames);
 
             page.AddAnnotation(widget);
             acroFields.Add(dict.GetIndirectReference());
         }
 
-        private static void AttachToggleJavaScript(PdfDocument pdf, PdfDictionary widgetDict, string targetOverlayFieldName)
+        private static void AttachToggleJavaScript(
+            PdfDocument pdf,
+            PdfDictionary widgetDict,
+            IReadOnlyList<string> targetOverlayFieldNames)
         {
-            string js =
-                $"var f = this.getField(\"{targetOverlayFieldName}\"); " +
-                "if (f) { f.display = (f.display == display.hidden) ? display.visible : display.hidden; }";
+            if (targetOverlayFieldNames.Count == 0) return;
+
+            string js;
+            if (targetOverlayFieldNames.Count == 1)
+            {
+                js =
+                    $"var f = this.getField(\"{targetOverlayFieldNames[0]}\"); " +
+                    "if (f) { f.display = (f.display == display.hidden) ? display.visible : display.hidden; }";
+            }
+            else
+            {
+                string arrayLiteral = string.Join(",", targetOverlayFieldNames.Select(n => $"\"{n}\""));
+                js =
+                    $"var names = [{arrayLiteral}]; " +
+                    "var show = null; " +
+                    "for (var i = 0; i < names.length; i++) { " +
+                    "var f = this.getField(names[i]); " +
+                    "if (f) { " +
+                    "if (show === null) { show = (f.display == display.hidden); } " +
+                    "f.display = show ? display.visible : display.hidden; " +
+                    "} }";
+            }
 
             var jsAction = PdfAction.CreateJavaScript(js);
             jsAction.GetPdfObject().MakeIndirect(pdf);
@@ -764,7 +925,7 @@ namespace BookViewer.Services
         }
 
         // -------------------------------------------------------------------------
-        // HTML -> PDF Rendering & Group Extraction
+        // HTML -> PDF Rendering & Tight Bounds Detection
         // -------------------------------------------------------------------------
 
         private async Task<byte[]> ConvertHtmlToPdfBytesAsync(
@@ -802,6 +963,15 @@ namespace BookViewer.Services
         {
             var m = Regex.Match(style, $@"(?:^|;)\s*{Regex.Escape(prop)}\s*:\s*(-?[\d\.]+)\s*px", RegexOptions.IgnoreCase);
             return m.Success && TryParseFloat(m.Groups[1].Value, out float v) ? v : null;
+        }
+
+        private static (float Tx, float Ty) ParseTranslatePx(string style)
+        {
+            var tr = Regex.Match(style, @"transform\s*:\s*translate\(\s*(-?[\d\.]+)(?:px)?(?:\s*,\s*(-?[\d\.]+)(?:px)?)?\s*\)", RegexOptions.IgnoreCase);
+            if (!tr.Success) return (0f, 0f);
+            float tx = TryParseFloat(tr.Groups[1].Value, out float px) ? px : 0f;
+            float ty = tr.Groups[2].Success && TryParseFloat(tr.Groups[2].Value, out float py) ? py : 0f;
+            return (tx, ty);
         }
 
         private static string SanitizeFieldName(string name) =>
@@ -1125,11 +1295,12 @@ namespace BookViewer.Services
             return InjectStyleIntoHead(processed, css);
         }
 
-        private (string? OverlayHtml, List<SvgOverlay> Svgs) BuildGroupOverlayContent(
+        private (string? OverlayHtml, List<Rectangle> CropRects, List<SvgOverlay> Svgs) BuildGroupOverlayContent(
             string html,
             InteractiveGroupSpec group,
             float widthPx,
             float heightPx,
+            float pageWidthPt,
             float pageHeightPt,
             float pxToPt)
         {
@@ -1139,11 +1310,12 @@ namespace BookViewer.Services
                 RegexOptions.IgnoreCase);
 
             if (!paneMatch.Success)
-                return (null, new List<SvgOverlay>());
+                return (null, new List<Rectangle>(), new List<SvgOverlay>());
 
             string inner = paneMatch.Groups[2].Value;
             var defaultColor = group.IsTeacherNotes ? new DeviceRgb(41, 103, 179) : new DeviceRgb(207, 0, 92);
             var keptHtml = new StringBuilder();
+            var cropRects = new List<Rectangle>();
             var groupSvgs = new List<SvgOverlay>();
 
             foreach (string element in ExtractTopLevelElements(inner))
@@ -1161,15 +1333,16 @@ namespace BookViewer.Services
 
                 // Strip <svg>...</svg> so pdfHTML never dumps mispositioned SVGs at (0, 0)
                 string withoutSvg = Regex.Replace(element, @"<svg\b[^>]*>[\s\S]*?</svg>", "", RegexOptions.IgnoreCase).Trim();
-                if (!string.IsNullOrWhiteSpace(withoutSvg))
+                if (HasRenderableHtmlContent(withoutSvg))
                 {
                     string visibleSnippet = Regex.Replace(withoutSvg, @"display\s*:\s*none\s*;?", "", RegexOptions.IgnoreCase);
                     keptHtml.Append(visibleSnippet);
+                    CollectTightHtmlRects(visibleSnippet, 0f, 0f, widthPx, heightPx, pageWidthPt, pageHeightPt, pxToPt, cropRects);
                 }
             }
 
             if (keptHtml.Length == 0)
-                return (null, groupSvgs);
+                return (null, new List<Rectangle>(), groupSvgs);
 
             string filteredHtml = html.Substring(0, paneMatch.Groups[2].Index)
                 + keptHtml
@@ -1190,7 +1363,182 @@ namespace BookViewer.Services
     .tbred, .tbnote {{ display: block !important; visibility: visible !important; }}
 </style>";
 
-            return (InjectStyleIntoHead(filteredHtml, css), groupSvgs);
+            return (InjectStyleIntoHead(filteredHtml, css), cropRects, groupSvgs);
+        }
+
+        private static List<Rectangle> ExtractFallbackHtmlCropRects(
+            string html,
+            bool isNotes,
+            float pageWidthPx,
+            float pageHeightPx,
+            float pageWidthPt,
+            float pageHeightPt,
+            float pxToPt)
+        {
+            var paneMatch = Regex.Match(
+                html,
+                @"<pane\b[^>]*\bclass\s*=\s*[""'][^""']*\bredAnswer\b[^""']*[""'][^>]*>([\s\S]*?)</pane>",
+                RegexOptions.IgnoreCase);
+
+            string scope = paneMatch.Success ? paneMatch.Groups[1].Value : html;
+            string requiredClass = isNotes ? "tbnote" : "tbred";
+            var cropRects = new List<Rectangle>();
+
+            foreach (string element in ExtractTopLevelElements(scope))
+            {
+                if (!HasClassInHtml(element, requiredClass)) continue;
+                string withoutSvg = Regex.Replace(element, @"<svg\b[^>]*>[\s\S]*?</svg>", "", RegexOptions.IgnoreCase).Trim();
+                if (!HasRenderableHtmlContent(withoutSvg)) continue;
+
+                CollectTightHtmlRects(withoutSvg, 0f, 0f, pageWidthPx, pageHeightPx, pageWidthPt, pageHeightPt, pxToPt, cropRects);
+            }
+
+            return cropRects;
+        }
+
+        private static bool HasRenderableHtmlContent(string snippet)
+        {
+            if (string.IsNullOrWhiteSpace(snippet)) return false;
+            if (Regex.IsMatch(snippet, @"<img\b", RegexOptions.IgnoreCase)) return true;
+
+            string text = System.Net.WebUtility.HtmlDecode(Regex.Replace(snippet, @"<[^>]+>", " "));
+            return !string.IsNullOrWhiteSpace(text);
+        }
+
+        private static void CollectTightHtmlRects(
+            string element,
+            float parentLeftPx,
+            float parentTopPx,
+            float pageWidthPx,
+            float pageHeightPx,
+            float pageWidthPt,
+            float pageHeightPt,
+            float pxToPt,
+            List<Rectangle> output)
+        {
+            var openMatch = Regex.Match(element, @"^\s*<([A-Za-z][A-Za-z0-9:-]*)\b([^>]*)>", RegexOptions.IgnoreCase);
+            if (!openMatch.Success) return;
+
+            string openTag = openMatch.Value;
+            string tagName = openMatch.Groups[1].Value;
+            string style = GetHtmlAttr(openTag, "style") ?? "";
+            var (tx, ty) = ParseTranslatePx(style);
+
+            float? localLeft = TryParseStylePx(style, "left");
+            float? localTop = TryParseStylePx(style, "top");
+            float absLeftPx = parentLeftPx + (localLeft ?? 0f) + tx;
+            float absTopPx = parentTopPx + (localTop ?? 0f) + ty;
+
+            float? widthPx = TryParseStylePx(style, "width");
+            float? heightPx = TryParseStylePx(style, "height");
+            if (widthPx is null && TryGetAttr(openTag, "width", out float aw) && aw > 0) widthPx = aw;
+            if (heightPx is null && TryGetAttr(openTag, "height", out float ah) && ah > 0) heightPx = ah;
+
+            string inner = ExtractInnerHtml(element, tagName, openMatch.Length);
+
+            // If this is a near-full-page wrapper container, recurse into its positioned children
+            bool isHugeWrapper = widthPx.HasValue && heightPx.HasValue &&
+                                 widthPx.Value >= pageWidthPx * 0.85f &&
+                                 heightPx.Value >= pageHeightPx * 0.85f;
+
+            if (isHugeWrapper && !string.IsNullOrWhiteSpace(inner))
+            {
+                int before = output.Count;
+                foreach (string child in ExtractTopLevelElements(inner))
+                {
+                    if (!HasRenderableHtmlContent(child)) continue;
+                    CollectTightHtmlRects(child, absLeftPx, absTopPx, pageWidthPx, pageHeightPx, pageWidthPt, pageHeightPt, pxToPt, output);
+                }
+                if (output.Count > before) return;
+            }
+
+            // If the element itself lacks left/top, check positioned children first
+            if ((localLeft is null || localTop is null) && !string.IsNullOrWhiteSpace(inner))
+            {
+                int before = output.Count;
+                foreach (string child in ExtractTopLevelElements(inner))
+                {
+                    if (!HasRenderableHtmlContent(child)) continue;
+                    CollectTightHtmlRects(child, absLeftPx, absTopPx, pageWidthPx, pageHeightPx, pageWidthPt, pageHeightPt, pxToPt, output);
+                }
+                if (output.Count > before) return;
+            }
+
+            if (localLeft is null && localTop is null && parentLeftPx == 0f && parentTopPx == 0f)
+                return;
+
+            // Estimate tight bounds when CSS width/height are missing
+            float finalW = widthPx ?? 0f;
+            float finalH = heightPx ?? 0f;
+            if (finalW <= 0f || finalH <= 0f)
+            {
+                var (estW, estH) = EstimateSnippetSizePx(element, inner, absLeftPx, pageWidthPx);
+                if (finalW <= 0f) finalW = estW;
+                if (finalH <= 0f) finalH = estH;
+            }
+
+            // Small safety margin so descenders, punctuation, and borders aren't clipped
+            const float padLeftPt = 4f;
+            const float padRightPt = 8f;
+            const float padTopPt = 4f;
+            const float padBottomPt = 6f;
+
+            float x = absLeftPx * pxToPt - padLeftPt;
+            float y = pageHeightPt - ((absTopPx + finalH) * pxToPt) - padBottomPt;
+            float w = finalW * pxToPt + padLeftPt + padRightPt;
+            float h = finalH * pxToPt + padTopPt + padBottomPt;
+
+            var clamped = ClampRectToPage(new Rectangle(x, y, w, h), pageWidthPt, pageHeightPt);
+            if (clamped != null)
+                output.Add(clamped);
+        }
+
+        private static string ExtractInnerHtml(string element, string tagName, int openEndIndex)
+        {
+            if (openEndIndex >= element.Length) return "";
+            string closeToken = $"</{tagName}";
+            int closeIdx = element.LastIndexOf(closeToken, StringComparison.OrdinalIgnoreCase);
+            if (closeIdx <= openEndIndex) return "";
+            return element.Substring(openEndIndex, closeIdx - openEndIndex);
+        }
+
+        private static (float WidthPx, float HeightPx) EstimateSnippetSizePx(
+            string fullElement,
+            string innerHtml,
+            float leftPx,
+            float pageWidthPx)
+        {
+            bool hasImg = Regex.IsMatch(fullElement, @"<img\b", RegexOptions.IgnoreCase);
+            float fontSizePx = 14f;
+            var fsMatch = Regex.Match(fullElement, @"font-size\s*:\s*([\d\.]+)\s*px", RegexOptions.IgnoreCase);
+            if (fsMatch.Success && TryParseFloat(fsMatch.Groups[1].Value, out float parsedFs) && parsedFs > 4f)
+                fontSizePx = parsedFs;
+
+            string textWithBreaks = Regex.Replace(innerHtml, @"<br\s*/?>", "\n", RegexOptions.IgnoreCase);
+            textWithBreaks = Regex.Replace(textWithBreaks, @"</(?:div|p|li)>", "\n", RegexOptions.IgnoreCase);
+            string plain = System.Net.WebUtility.HtmlDecode(Regex.Replace(textWithBreaks, @"<[^>]+>", ""));
+            var lines = plain.Split('\n').Select(l => l.TrimEnd()).ToList();
+
+            int maxChars = lines.Count > 0 ? lines.Max(l => l.Length) : 0;
+            int lineCount = Math.Max(1, lines.Count(l => l.Length > 0));
+            float availableW = Math.Max(48f, pageWidthPx - Math.Max(0f, leftPx));
+
+            float estW = Math.Max(36f, maxChars * fontSizePx * 0.62f + 16f);
+            if (estW > availableW)
+            {
+                int wrapFactor = (int)Math.Ceiling(estW / availableW);
+                estW = availableW;
+                lineCount = Math.Max(lineCount, wrapFactor);
+            }
+
+            float estH = Math.Max(24f, lineCount * fontSizePx * 1.45f + 10f);
+            if (hasImg && maxChars == 0)
+            {
+                estW = Math.Min(availableW, 120f);
+                estH = 80f;
+            }
+
+            return (estW, estH);
         }
 
         private static List<string> ExtractTopLevelElements(string html)
@@ -1617,14 +1965,15 @@ namespace BookViewer.Services
             var list = new List<SvgOverlay>();
             var seen = new HashSet<string>(StringComparer.Ordinal);
 
-            // Accumulate parent wrapper left/top offset when an <svg> sits inside a positioned container
+            // Accumulate parent wrapper left/top + transform: translate(...) when an <svg> sits inside a container
             float wrapperLeftPx = 0f, wrapperTopPx = 0f;
             var outerTag = Regex.Match(snippet, @"^\s*<(?!svg\b)[A-Za-z][A-Za-z0-9:-]*\b[^>]*>", RegexOptions.IgnoreCase);
             if (outerTag.Success)
             {
                 string outerStyle = GetHtmlAttr(outerTag.Value, "style") ?? "";
-                wrapperLeftPx = TryParseStylePx(outerStyle, "left") ?? 0f;
-                wrapperTopPx = TryParseStylePx(outerStyle, "top") ?? 0f;
+                var (wtx, wty) = ParseTranslatePx(outerStyle);
+                wrapperLeftPx = (TryParseStylePx(outerStyle, "left") ?? 0f) + wtx;
+                wrapperTopPx = (TryParseStylePx(outerStyle, "top") ?? 0f) + wty;
             }
 
             var svgRegex = new Regex(@"<svg\b(?<tag>[^>]*)>(?<content>[\s\S]*?)</svg>", RegexOptions.IgnoreCase);
@@ -1638,20 +1987,14 @@ namespace BookViewer.Services
                     continue;
 
                 string style = GetHtmlAttr(tag, "style") ?? "";
-                float leftPx = wrapperLeftPx + (TryParseStylePx(style, "left") ?? 0f);
-                float topPx = wrapperTopPx + (TryParseStylePx(style, "top") ?? 0f);
+                var (tx, ty) = ParseTranslatePx(style);
+                float leftPx = wrapperLeftPx + (TryParseStylePx(style, "left") ?? 0f) + tx;
+                float topPx = wrapperTopPx + (TryParseStylePx(style, "top") ?? 0f) + ty;
 
                 float widthPx = TryParseStylePx(style, "width") ?? 0f;
                 float heightPx = TryParseStylePx(style, "height") ?? 0f;
                 if (widthPx <= 0 && TryGetAttr(tag, "width", out float aw) && aw > 0) widthPx = aw;
                 if (heightPx <= 0 && TryGetAttr(tag, "height", out float ah) && ah > 0) heightPx = ah;
-
-                var tr = Regex.Match(tag, @"transform\s*:\s*translate\(\s*(-?[\d\.]+)(?:px)?(?:\s*,\s*(-?[\d\.]+)(?:px)?)?\s*\)", RegexOptions.IgnoreCase);
-                if (tr.Success)
-                {
-                    if (TryParseFloat(tr.Groups[1].Value, out float tx)) leftPx += tx;
-                    if (tr.Groups[2].Success && TryParseFloat(tr.Groups[2].Value, out float ty)) topPx += ty;
-                }
 
                 float vbX = 0f, vbY = 0f, vbW = widthPx > 0 ? widthPx : 82f, vbH = heightPx > 0 ? heightPx : 32f;
                 var vb = Regex.Match(tag, @"\bviewBox=[""']\s*(-?[\d\.]+)[,\s]+(-?[\d\.]+)[,\s]+([\d\.]+)[,\s]+([\d\.]+)\s*[""']", RegexOptions.IgnoreCase);
@@ -1799,7 +2142,7 @@ namespace BookViewer.Services
 
         private static string F(float v) => v.ToString("0.###", CultureInfo.InvariantCulture);
 
-        private static void DrawSvgPath(PdfCanvas canvas, SvgOverlay shape, string pathD)
+        private static void DrawSvgPath(PdfCanvas canvas, SvgOverlay shape, string pathD, float offsetX, float offsetY)
         {
             try
             {
@@ -1808,8 +2151,8 @@ namespace BookViewer.Services
                 float? lastCX = null, lastCY = null, lastQX = null, lastQY = null;
                 bool startNew = true;
 
-                float ToX(float sx) => shape.X + (sx - shape.ViewBoxX) * shape.ScaleX;
-                float ToY(float sy) => shape.Y + shape.H - ((sy - shape.ViewBoxY) * shape.ScaleY);
+                float ToX(float sx) => shape.X + offsetX + (sx - shape.ViewBoxX) * shape.ScaleX;
+                float ToY(float sy) => shape.Y + offsetY + shape.H - ((sy - shape.ViewBoxY) * shape.ScaleY);
 
                 int i = 0;
                 char cmd = '\0';
