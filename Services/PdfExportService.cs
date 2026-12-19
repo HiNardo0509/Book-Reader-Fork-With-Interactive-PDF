@@ -3,16 +3,22 @@ using iText.Html2pdf.Resolver.Font;
 using iText.Kernel.Colors;
 using iText.Kernel.Geom;
 using iText.Kernel.Pdf;
+using iText.Kernel.Pdf.Action;
+using iText.Kernel.Pdf.Annot;
 using iText.Kernel.Pdf.Canvas;
+using iText.Kernel.Pdf.Layer;
+using iText.Kernel.Pdf.Navigation;
 using iText.Kernel.Utils;
 using iText.Layout.Font;
 using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
+using System.Xml;
 using Path = System.IO.Path;
 
 namespace BookViewer.Services
@@ -32,6 +38,16 @@ namespace BookViewer.Services
             _bookService = bookService;
         }
 
+        private sealed class ResourceLinkSpec
+        {
+            public string Url { get; set; } = "";
+            public string Description { get; set; } = "";
+            public float X { get; set; }
+            public float Y { get; set; }
+            public float Width { get; set; } = 28f;
+            public float Height { get; set; } = 28f;
+        }
+
         public async Task ExportBookAsPdfAsync(
             string outputPath,
             bool includeAnswers,
@@ -39,7 +55,7 @@ namespace BookViewer.Services
             bool includeStudentAnswers)
         {
             var tempDir = Path.Combine(Path.GetTempPath(), "BookViewerPdfExport");
-        
+
             try
             {
                 var totalPages = _bookService.PageFiles.Count;
@@ -48,37 +64,40 @@ namespace BookViewer.Services
                     OnError?.Invoke(this, "No pages to export");
                     return;
                 }
-        
+
                 if (Directory.Exists(tempDir))
                 {
                     try { Directory.Delete(tempDir, true); } catch { }
                 }
                 Directory.CreateDirectory(tempDir);
-        
+
                 const float pxToPt = 0.75f;
                 var pdfStreams = new List<byte[]>();
-        
+
                 for (int i = 0; i < totalPages; i++)
                 {
                     OnProgress?.Invoke(this, (int)((i / (double)totalPages) * 100));
-        
+
                     var filePath = _bookService.PageFiles[i];
-        
+
                     string html = await _bookService.BuildPageHtmlForRenderAsync(
                         filePath, includeAnswers, includeTeacherNotes, includeStudentAnswers);
-        
+
                     var (htmlWidthPx, htmlHeightPx) = ExtractPageDimensions(html);
                     var pageSize = new PageSize(htmlWidthPx * pxToPt, htmlHeightPx * pxToPt);
-        
+
+                    var resourceLinks = await ExtractResourceLinksAsync(filePath, html, pageSize.GetHeight(), pxToPt);
+                    var htmlWebLinks = ExtractHtmlWebLinks(html, pageSize.GetHeight(), pxToPt);
+
                     html = InjectPdfCss(html, htmlWidthPx, htmlHeightPx, pxToPt, includeTeacherNotes, includeStudentAnswers);
                     html = await ExtractBase64ImagesAsync(html, tempDir, i);
                     html = SanitizeUrisForAndroid(html);
-        
+
                     var fontProvider = await BuildFontProviderAsync(html, tempDir);
                     var converterProperties = new ConverterProperties();
                     converterProperties.SetFontProvider(fontProvider);
-                    converterProperties.SetCreateAcroForm(false);
-        
+                    converterProperties.SetCreateAcroForm(true);
+
                     var pageDir = Path.GetDirectoryName(filePath);
                     if (!string.IsNullOrWhiteSpace(pageDir) && Directory.Exists(pageDir))
                     {
@@ -86,10 +105,10 @@ namespace BookViewer.Services
                                             + Path.DirectorySeparatorChar;
                         converterProperties.SetBaseUri(new Uri(normalizedDir).AbsoluteUri);
                     }
-        
+
                     byte[] pageBytes;
-        
-                    // 1. Generate the base HTML to PDF page
+
+                    // 1. Base HTML -> PDF page
                     using (var ms = new MemoryStream())
                     {
                         using (var writer = new PdfWriter(ms))
@@ -100,32 +119,47 @@ namespace BookViewer.Services
                         }
                         pageBytes = ms.ToArray();
                     }
-        
-                    // 2. If answers requested, overlay the SVG shapes safely using AppendMode
-                    if (includeAnswers)
+
+                    // 2. Append SVG overlays, OCG layers, and clickable URI annotations
+                    var pageAnswers = includeAnswers
+                        ? ExtractAnswerPositions(html, pageSize.GetHeight(), pxToPt)
+                        : new AnswerPositions();
+
+                    bool hasSvg = includeAnswers && pageAnswers.Svgs.Count > 0;
+                    bool hasLinks = resourceLinks.Count > 0 || htmlWebLinks.Count > 0;
+                    bool hasLayers = includeStudentAnswers || includeTeacherNotes;
+
+                    if (hasSvg || hasLinks || hasLayers)
                     {
-                        var pageAnswers = ExtractAnswerPositions(html, pageSize.GetHeight(), pxToPt);
-                        if (pageAnswers.Svgs.Count > 0)
+                        using var readMs = new MemoryStream(pageBytes);
+                        using var writeMs = new MemoryStream();
+                        using var reader = new PdfReader(readMs);
+                        using var writer = new PdfWriter(writeMs);
+                        using var pdf = new PdfDocument(reader, writer, new StampingProperties().UseAppendMode());
+
+                        if (hasLayers)
                         {
-                            using (var readMs = new MemoryStream(pageBytes))
-                            using (var writeMs = new MemoryStream())
-                            {
-                                using (var reader = new PdfReader(readMs))
-                                using (var writer = new PdfWriter(writeMs))
-                                using (var pdf = new PdfDocument(reader, writer, new StampingProperties().UseAppendMode()))
-                                {
-                                    DrawSvgOverlays(pdf, pageAnswers.Svgs);
-                                }
-                                pageBytes = writeMs.ToArray();
-                            }
+                            ConfigureOptionalContentLayers(pdf, includeStudentAnswers, includeTeacherNotes);
                         }
+
+                        if (hasSvg)
+                        {
+                            DrawSvgOverlays(pdf, pageAnswers.Svgs);
+                        }
+
+                        if (hasLinks)
+                        {
+                            AddLinkAnnotations(pdf, resourceLinks, htmlWebLinks);
+                        }
+
+                        pageBytes = writeMs.ToArray();
                     }
-        
+
                     pdfStreams.Add(pageBytes);
                 }
-        
+
                 OnProgress?.Invoke(this, 100);
-        
+
                 using (var writer = new PdfWriter(outputPath))
                 using (var mergedPdf = new PdfDocument(writer))
                 {
@@ -137,8 +171,10 @@ namespace BookViewer.Services
                         using var sourcePdf = new PdfDocument(reader);
                         merger.Merge(sourcePdf, 1, sourcePdf.GetNumberOfPages());
                     }
+
+                    AddBookmarksFromPageFiles(mergedPdf, _bookService.PageFiles);
                 }
-        
+
                 OnComplete?.Invoke(this, outputPath);
             }
             catch (Exception ex)
@@ -153,6 +189,238 @@ namespace BookViewer.Services
                 }
                 catch { }
             }
+        }
+
+        private async Task<List<ResourceLinkSpec>> ExtractResourceLinksAsync(
+            string stepFilePath,
+            string html,
+            float pageHeightPt,
+            float pxToPt)
+        {
+            var links = new List<ResourceLinkSpec>();
+            var dir = Path.GetDirectoryName(stepFilePath) ?? "";
+            var name = Path.GetFileNameWithoutExtension(stepFilePath);
+            var dataXmlPath = Path.Combine(dir, name + "_data.xml");
+
+            if (File.Exists(dataXmlPath))
+            {
+                try
+                {
+                    var raw = await File.ReadAllTextAsync(dataXmlPath);
+                    var doc = new XmlDocument();
+                    doc.LoadXml(raw);
+
+                    var items = doc.SelectNodes("//links/array/item") ?? doc.SelectNodes("//links//item");
+                    if (items != null)
+                    {
+                        foreach (XmlNode item in items)
+                        {
+                            var url = FirstNonEmpty(item,
+                                "teacherwebpath", "studentwebpath",
+                                "teacheriospath", "studentiospath",
+                                "teacherandroidpath", "studentandroidpath",
+                                "teacherpcpath", "studentpcpath",
+                                "teachermacpath", "studentmacpath",
+                                "path");
+
+                            if (string.IsNullOrWhiteSpace(url)) continue;
+
+                            url = DecodeUrl(url);
+                            if (!IsOpenableWebUrl(url)) continue;
+
+                            var xStr = item.SelectSingleNode("x")?.InnerText ?? "";
+                            var yStr = item.SelectSingleNode("y")?.InnerText ?? "";
+                            if (!TryParseFloat(xStr, out float xPx) || !TryParseFloat(yStr, out float yPx))
+                                continue;
+
+                            var desc = DecodeUrl(item.SelectSingleNode("desc")?.InnerText ?? "");
+
+                            links.Add(new ResourceLinkSpec
+                            {
+                                Url = url,
+                                Description = desc,
+                                X = xPx * pxToPt,
+                                Y = pageHeightPt - ((yPx + 28f) * pxToPt),
+                                Width = 28f * pxToPt,
+                                Height = 28f * pxToPt
+                            });
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            var resBtnMatches = Regex.Matches(
+                html,
+                @"<img\b[^>]*\bclass=['""][^'""]*\bresbtn\b[^'""]*['""][^>]*>",
+                RegexOptions.IgnoreCase);
+
+            foreach (Match m in resBtnMatches)
+            {
+                var tag = m.Value;
+                var urlMatch = Regex.Match(tag, @"\bdata-url=['""]([^'""]+)['""]", RegexOptions.IgnoreCase);
+                if (!urlMatch.Success) continue;
+
+                var url = System.Net.WebUtility.HtmlDecode(urlMatch.Groups[1].Value);
+                if (!IsOpenableWebUrl(url)) continue;
+
+                float leftPx = 0f, topPx = 0f;
+                var lMatch = Regex.Match(tag, @"\bleft\s*:\s*(-?[\d\.]+)px", RegexOptions.IgnoreCase);
+                var tMatch = Regex.Match(tag, @"\btop\s*:\s*(-?[\d\.]+)px", RegexOptions.IgnoreCase);
+                if (lMatch.Success) TryParseFloat(lMatch.Groups[1].Value, out leftPx);
+                if (tMatch.Success) TryParseFloat(tMatch.Groups[1].Value, out topPx);
+
+                var descMatch = Regex.Match(tag, @"\bdata-desc=['""]([^'""]*)['""]", RegexOptions.IgnoreCase);
+                var desc = descMatch.Success ? System.Net.WebUtility.HtmlDecode(descMatch.Groups[1].Value) : "";
+
+                links.Add(new ResourceLinkSpec
+                {
+                    Url = url,
+                    Description = desc,
+                    X = leftPx * pxToPt,
+                    Y = pageHeightPt - ((topPx + 28f) * pxToPt),
+                    Width = 28f * pxToPt,
+                    Height = 28f * pxToPt
+                });
+            }
+
+            return links;
+        }
+
+        private List<ResourceLinkSpec> ExtractHtmlWebLinks(string html, float pageHeightPt, float pxToPt)
+        {
+            var links = new List<ResourceLinkSpec>();
+            var anchorMatches = Regex.Matches(
+                html,
+                @"<a\b[^>]*\bhref=['""](https?://[^'""]+)['""][^>]*style=['""]([^'""]*)['""][^>]*>",
+                RegexOptions.IgnoreCase);
+
+            foreach (Match m in anchorMatches)
+            {
+                var url = System.Net.WebUtility.HtmlDecode(m.Groups[1].Value);
+                if (!IsOpenableWebUrl(url)) continue;
+
+                var style = m.Groups[2].Value;
+                float leftPx = 0f, topPx = 0f, wPx = 120f, hPx = 24f;
+
+                if (Regex.Match(style, @"\bleft\s*:\s*(-?[\d\.]+)px", RegexOptions.IgnoreCase) is { Success: true } l)
+                    TryParseFloat(l.Groups[1].Value, out leftPx);
+                if (Regex.Match(style, @"\btop\s*:\s*(-?[\d\.]+)px", RegexOptions.IgnoreCase) is { Success: true } t)
+                    TryParseFloat(t.Groups[1].Value, out topPx);
+                if (Regex.Match(style, @"\bwidth\s*:\s*([\d\.]+)px", RegexOptions.IgnoreCase) is { Success: true } w)
+                    TryParseFloat(w.Groups[1].Value, out wPx);
+                if (Regex.Match(style, @"\bheight\s*:\s*([\d\.]+)px", RegexOptions.IgnoreCase) is { Success: true } h)
+                    TryParseFloat(h.Groups[1].Value, out hPx);
+
+                links.Add(new ResourceLinkSpec
+                {
+                    Url = url,
+                    X = leftPx * pxToPt,
+                    Y = pageHeightPt - ((topPx + hPx) * pxToPt),
+                    Width = Math.Max(12f, wPx * pxToPt),
+                    Height = Math.Max(12f, hPx * pxToPt)
+                });
+            }
+
+            return links;
+        }
+
+        private static void AddLinkAnnotations(
+            PdfDocument pdf,
+            List<ResourceLinkSpec> resourceLinks,
+            List<ResourceLinkSpec> htmlWebLinks)
+        {
+            if (pdf.GetNumberOfPages() == 0) return;
+            var page = pdf.GetPage(1);
+
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var link in resourceLinks.Concat(htmlWebLinks))
+            {
+                if (!IsOpenableWebUrl(link.Url)) continue;
+
+                var rect = new Rectangle(link.X, link.Y, link.Width, link.Height);
+                string key = $"{link.Url}|{rect.GetX():0.#}|{rect.GetY():0.#}|{rect.GetWidth():0.#}|{rect.GetHeight():0.#}";
+                if (!seen.Add(key)) continue;
+
+                var annot = new PdfLinkAnnotation(rect);
+                annot.SetAction(PdfAction.CreateURI(link.Url));
+                annot.SetHighlightMode(PdfAnnotation.HIGHLIGHT_INVERT);
+                annot.SetBorder(new PdfArray(new float[] { 0, 0, 0 }));
+                if (!string.IsNullOrWhiteSpace(link.Description))
+                {
+                    annot.SetContents(link.Description);
+                }
+                page.AddAnnotation(annot);
+            }
+        }
+
+        private static void ConfigureOptionalContentLayers(
+            PdfDocument pdf,
+            bool includeStudentAnswers,
+            bool includeTeacherNotes)
+        {
+            var layers = new List<PdfLayer>();
+
+            if (includeStudentAnswers)
+            {
+                var studentLayer = new PdfLayer("Student Answers", pdf);
+                studentLayer.SetOn(true);
+                layers.Add(studentLayer);
+            }
+
+            if (includeTeacherNotes)
+            {
+                var teacherLayer = new PdfLayer("Teacher Notes", pdf);
+                teacherLayer.SetOn(true);
+                layers.Add(teacherLayer);
+            }
+
+            if (layers.Count > 0)
+            {
+                pdf.GetCatalog().GetOCProperties(true);
+            }
+        }
+
+        private static void AddBookmarksFromPageFiles(PdfDocument mergedPdf, IReadOnlyList<string> pageFiles)
+        {
+            var rootOutline = mergedPdf.GetOutlines(false);
+            int max = Math.Min(mergedPdf.GetNumberOfPages(), pageFiles.Count);
+
+            for (int i = 0; i < max; i++)
+            {
+                var section = Path.GetFileName(Path.GetDirectoryName(pageFiles[i]) ?? "");
+                var step = Path.GetFileNameWithoutExtension(pageFiles[i]);
+                var title = string.IsNullOrWhiteSpace(section) ? step : $"{section} - {step}";
+
+                var outline = rootOutline.AddOutline(title);
+                outline.AddDestination(
+                    PdfExplicitDestination.CreateFit(mergedPdf.GetPage(i + 1)));
+            }
+        }
+
+        private static bool IsOpenableWebUrl(string url)
+        {
+            if (string.IsNullOrWhiteSpace(url)) return false;
+            return Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri)
+                   && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps);
+        }
+
+        private static string DecodeUrl(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return "";
+            var s = Regex.Replace(raw, @"%u([0-9A-Fa-f]{4})",
+                m => ((char)Convert.ToInt32(m.Groups[1].Value, 16)).ToString());
+            return Uri.UnescapeDataString(Uri.UnescapeDataString(s)).Trim();
+        }
+
+        private static string FirstNonEmpty(XmlNode item, params string[] names)
+        {
+            foreach (var n in names)
+            {
+                var v = item.SelectSingleNode(n)?.InnerText;
+                if (!string.IsNullOrWhiteSpace(v)) return v.Trim();
+            }
+            return "";
         }
 
         private (float widthPx, float heightPx) ExtractPageDimensions(string html)
@@ -183,16 +451,16 @@ namespace BookViewer.Services
                 @"\bsrc\s*=\s*([""'])\s*\1",
                 @"src=""about:blank""",
                 RegexOptions.IgnoreCase);
-        
+
             html = Regex.Replace(
                 html,
                 @"url\(\s*([""']?)\s*\1\s*\)",
                 "none",
                 RegexOptions.IgnoreCase);
-        
+
             return html;
         }
-        
+
         private class SvgOverlay
         {
             public string PathD { get; set; } = "";
