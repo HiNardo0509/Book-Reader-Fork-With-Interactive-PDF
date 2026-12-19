@@ -65,18 +65,21 @@ namespace BookViewer.Services
         private sealed class InteractiveGroupSpec
         {
             public string Id { get; set; } = "";
+            public string OriginalImgTag { get; set; } = "";
             public float LeftPx { get; set; }
             public float TopPx { get; set; }
             public float WidthPx { get; set; } = 28f;
             public float HeightPx { get; set; } = 28f;
             public bool IsTeacherNotes { get; set; }
+            public bool NeedsVectorFallbackIcon { get; set; }
             public HashSet<string> TargetLinkNames { get; set; } = new(StringComparer.OrdinalIgnoreCase);
         }
 
         private sealed class RenderedGroupOverlay
         {
             public InteractiveGroupSpec Group { get; set; } = new();
-            public byte[] OverlayPdfBytes { get; set; } = Array.Empty<byte>();
+            public byte[]? OverlayPdfBytes { get; set; }
+            public List<SvgOverlay> Svgs { get; set; } = new();
         }
 
         private sealed class SvgOverlay
@@ -86,8 +89,12 @@ namespace BookViewer.Services
             public float Y { get; set; }
             public float W { get; set; }
             public float H { get; set; }
+            public float ViewBoxX { get; set; }
+            public float ViewBoxY { get; set; }
             public float ScaleX { get; set; } = 1.0f;
             public float ScaleY { get; set; } = 1.0f;
+            public float StrokeWidth { get; set; } = 1.2f;
+            public DeviceRgb StrokeColor { get; set; } = new DeviceRgb(207, 0, 92);
         }
 
         private sealed class RenderedPageData
@@ -97,7 +104,8 @@ namespace BookViewer.Services
             public byte[]? FallbackAnswersOverlayBytes { get; set; }
             public byte[]? FallbackTeacherNotesOverlayBytes { get; set; }
             public string FilePath { get; set; } = "";
-            public List<SvgOverlay> Svgs { get; set; } = new();
+            public List<SvgOverlay> FallbackAnswerSvgs { get; set; } = new();
+            public List<SvgOverlay> FallbackNoteSvgs { get; set; } = new();
             public List<ResourceLinkSpec> WebLinks { get; set; } = new();
             public List<InternalJumpSpec> InternalJumps { get; set; } = new();
         }
@@ -142,25 +150,21 @@ namespace BookViewer.Services
 
                     var (htmlWidthPx, htmlHeightPx) = ExtractPageDimensions(rawHtml);
                     var pageSize = new PageSize(htmlWidthPx * pxToPt, htmlHeightPx * pxToPt);
-
-                    stage = $"page {i + 1}: extract interactivity";
-                    var resourceLinks = await ExtractResourceLinksAsync(filePath, rawHtml, pageSize.GetHeight(), pxToPt);
-                    var htmlWebLinks = ExtractHtmlWebLinks(rawHtml, pageSize.GetHeight(), pxToPt);
-                    var allWebLinks = resourceLinks.Concat(htmlWebLinks).ToList();
-                    var internalJumps = ExtractInternalSplitPaneJumps(rawHtml, pageSize.GetHeight(), pxToPt);
-
-                    var interactiveGroups = ParseInteractiveGroups(rawHtml, wantAnswers, includeTeacherNotes);
-
-                    stage = $"page {i + 1}: extract svgs";
-                    var svgs = wantAnswers
-                        ? ExtractSvgAnswerOverlays(rawHtml, pageSize.GetHeight(), pxToPt)
-                        : new List<SvgOverlay>();
+                    var pageDir = Path.GetDirectoryName(filePath);
 
                     stage = $"page {i + 1}: prepare assets";
                     string sharedHtml = await ExtractBase64ImagesAsync(rawHtml, tempDir, i);
                     sharedHtml = SanitizeUris(sharedHtml);
+                    sharedHtml = ResolveButtonIconSources(sharedHtml, pageDir);
 
-                    var pageDir = Path.GetDirectoryName(filePath);
+                    stage = $"page {i + 1}: extract interactivity";
+                    var resourceLinks = await ExtractResourceLinksAsync(filePath, sharedHtml, pageSize.GetHeight(), pxToPt);
+                    var htmlWebLinks = ExtractHtmlWebLinks(sharedHtml, pageSize.GetHeight(), pxToPt);
+                    var allWebLinks = resourceLinks.Concat(htmlWebLinks).ToList();
+                    var internalJumps = ExtractInternalSplitPaneJumps(sharedHtml, pageSize.GetHeight(), pxToPt);
+
+                    var interactiveGroups = ParseInteractiveGroups(sharedHtml, wantAnswers, includeTeacherNotes, pageDir);
+
                     string? baseUri = null;
                     if (!string.IsNullOrWhiteSpace(pageDir) && Directory.Exists(pageDir))
                     {
@@ -169,30 +173,39 @@ namespace BookViewer.Services
                         baseUri = new Uri(normalizedDir).AbsoluteUri;
                     }
 
-                    // Pass A: Clean 1:1 base page (native visible icons preserved; answers/notes hidden)
+                    // Pass A: Clean 1:1 base page (native visible icons explicitly unhidden; answers/notes hidden)
                     stage = $"page {i + 1}: html2pdf base";
-                    string baseHtml = InjectBasePdfCss(sharedHtml, htmlWidthPx, htmlHeightPx, pxToPt, wantAnswers, includeTeacherNotes);
+                    string baseHtml = BuildBasePageHtml(sharedHtml, interactiveGroups, htmlWidthPx, htmlHeightPx, pxToPt);
                     byte[] baseBytes = await ConvertHtmlToPdfBytesAsync(baseHtml, pageSize, tempDir, baseUri, pageDir);
 
-                    // Pass B: Per-button 1:1 interactive group overlays
+                    // Pass B: Per-button 1:1 interactive group overlays (HTML text via pdfHTML + SVGs via native PDF canvas)
                     var groupOverlays = new List<RenderedGroupOverlay>();
                     foreach (var grp in interactiveGroups)
                     {
                         stage = $"page {i + 1}: html2pdf group {grp.Id}";
-                        string? groupHtml = BuildGroupOverlayHtml(sharedHtml, grp, htmlWidthPx, htmlHeightPx, pxToPt);
-                        if (string.IsNullOrEmpty(groupHtml)) continue;
+                        var (groupHtml, groupSvgs) = BuildGroupOverlayContent(
+                            sharedHtml, grp, htmlWidthPx, htmlHeightPx, pageSize.GetHeight(), pxToPt);
 
-                        byte[] groupBytes = await ConvertHtmlToPdfBytesAsync(groupHtml, pageSize, tempDir, baseUri, pageDir);
+                        if (string.IsNullOrEmpty(groupHtml) && groupSvgs.Count == 0)
+                            continue;
+
+                        byte[]? groupBytes = null;
+                        if (!string.IsNullOrEmpty(groupHtml))
+                            groupBytes = await ConvertHtmlToPdfBytesAsync(groupHtml, pageSize, tempDir, baseUri, pageDir);
+
                         groupOverlays.Add(new RenderedGroupOverlay
                         {
                             Group = grp,
-                            OverlayPdfBytes = groupBytes
+                            OverlayPdfBytes = groupBytes,
+                            Svgs = groupSvgs
                         });
                     }
 
                     // Pass C: Fallback page-wide overlays ONLY if a page has answers/notes not bound to any visible icon
                     byte[]? fallbackAnswersBytes = null;
                     byte[]? fallbackNotesBytes = null;
+                    var fallbackAnswerSvgs = new List<SvgOverlay>();
+                    var fallbackNoteSvgs = new List<SvgOverlay>();
 
                     bool hasAnswerGroups = groupOverlays.Any(g => !g.Group.IsTeacherNotes);
                     bool hasNoteGroups = groupOverlays.Any(g => g.Group.IsTeacherNotes);
@@ -200,6 +213,7 @@ namespace BookViewer.Services
                     if (wantAnswers && !hasAnswerGroups && (HasClassInHtml(sharedHtml, "tbred") || HasClassInHtml(sharedHtml, "redAnswer")))
                     {
                         stage = $"page {i + 1}: html2pdf fallback answers overlay";
+                        fallbackAnswerSvgs = ExtractSvgOverlaysFromHtml(sharedHtml, "tbred", pageSize.GetHeight(), pxToPt, new DeviceRgb(207, 0, 92));
                         string ansHtml = InjectFallbackOverlayPdfCss(sharedHtml, htmlWidthPx, htmlHeightPx, pxToPt, isNotes: false);
                         fallbackAnswersBytes = await ConvertHtmlToPdfBytesAsync(ansHtml, pageSize, tempDir, baseUri, pageDir);
                     }
@@ -207,6 +221,7 @@ namespace BookViewer.Services
                     if (includeTeacherNotes && !hasNoteGroups && HasClassInHtml(sharedHtml, "tbnote"))
                     {
                         stage = $"page {i + 1}: html2pdf fallback notes overlay";
+                        fallbackNoteSvgs = ExtractSvgOverlaysFromHtml(sharedHtml, "tbnote", pageSize.GetHeight(), pxToPt, new DeviceRgb(41, 103, 179));
                         string notesHtml = InjectFallbackOverlayPdfCss(sharedHtml, htmlWidthPx, htmlHeightPx, pxToPt, isNotes: true);
                         fallbackNotesBytes = await ConvertHtmlToPdfBytesAsync(notesHtml, pageSize, tempDir, baseUri, pageDir);
                     }
@@ -218,7 +233,8 @@ namespace BookViewer.Services
                         FallbackAnswersOverlayBytes = fallbackAnswersBytes,
                         FallbackTeacherNotesOverlayBytes = fallbackNotesBytes,
                         FilePath = filePath,
-                        Svgs = svgs,
+                        FallbackAnswerSvgs = fallbackAnswerSvgs,
+                        FallbackNoteSvgs = fallbackNoteSvgs,
                         WebLinks = allWebLinks,
                         InternalJumps = internalJumps
                     });
@@ -285,14 +301,14 @@ namespace BookViewer.Services
                             var go = data.GroupOverlays[g];
                             stage = $"add group widget page {pageNum} ({go.Group.Id})";
                             string fieldName = $"ov_p{pageNum}_{SanitizeFieldName(go.Group.Id)}_{g}";
-                            var xObj = BuildCombinedOverlayXObject(stampedPdf, pageRect, go.OverlayPdfBytes, null);
+                            var xObj = BuildCombinedOverlayXObject(stampedPdf, pageRect, go.OverlayPdfBytes, go.Svgs);
                             AddOverlayWidgetField(stampedPdf, page, acroFields, fieldName, pageRect, xObj, startVisible: false);
                             groupBindings.Add((go.Group, fieldName));
                         }
 
                         // B. Fallback page-wide overlay widgets (only if unbound answers/notes existed)
-                        bool hasFallbackAnswers = wantAnswers && (data.FallbackAnswersOverlayBytes != null || (data.GroupOverlays.Count == 0 && data.Svgs.Count > 0));
-                        bool hasFallbackNotes = includeTeacherNotes && data.FallbackTeacherNotesOverlayBytes != null;
+                        bool hasFallbackAnswers = wantAnswers && (data.FallbackAnswersOverlayBytes != null || data.FallbackAnswerSvgs.Count > 0);
+                        bool hasFallbackNotes = includeTeacherNotes && (data.FallbackTeacherNotesOverlayBytes != null || data.FallbackNoteSvgs.Count > 0);
 
                         string fallbackAnsField = $"ans_overlay_p{pageNum}";
                         string fallbackNotesField = $"notes_overlay_p{pageNum}";
@@ -300,34 +316,48 @@ namespace BookViewer.Services
                         if (hasFallbackAnswers)
                         {
                             stage = $"add fallback answers widget page {pageNum}";
-                            var fallbackSvgs = data.FallbackAnswersOverlayBytes == null ? data.Svgs : null;
-                            var ansXObj = BuildCombinedOverlayXObject(stampedPdf, pageRect, data.FallbackAnswersOverlayBytes, fallbackSvgs);
+                            var ansXObj = BuildCombinedOverlayXObject(stampedPdf, pageRect, data.FallbackAnswersOverlayBytes, data.FallbackAnswerSvgs);
                             AddOverlayWidgetField(stampedPdf, page, acroFields, fallbackAnsField, pageRect, ansXObj, startVisible: false);
                         }
 
-                        if (hasFallbackNotes && data.FallbackTeacherNotesOverlayBytes != null)
+                        if (hasFallbackNotes)
                         {
                             stage = $"add fallback notes widget page {pageNum}";
-                            var notesXObj = BuildCombinedOverlayXObject(stampedPdf, pageRect, data.FallbackTeacherNotesOverlayBytes, null);
+                            var notesXObj = BuildCombinedOverlayXObject(stampedPdf, pageRect, data.FallbackTeacherNotesOverlayBytes, data.FallbackNoteSvgs);
                             AddOverlayWidgetField(stampedPdf, page, acroFields, fallbackNotesField, pageRect, notesXObj, startVisible: false);
                         }
 
-                        // C. Transparent clickable buttons directly over each native 1:1 book icon
+                        // C. Clickable buttons directly over each native 1:1 book icon
                         for (int g = 0; g < groupBindings.Count; g++)
                         {
                             var (grp, targetField) = groupBindings[g];
-                            stage = $"add transparent button page {pageNum} ({grp.Id})";
+                            stage = $"add button page {pageNum} ({grp.Id})";
 
                             float btnX = grp.LeftPx * pxToPt;
                             float btnW = Math.Max(18f, grp.WidthPx * pxToPt);
                             float btnH = Math.Max(18f, grp.HeightPx * pxToPt);
                             float btnY = pageRect.GetHeight() - (grp.TopPx + grp.HeightPx) * pxToPt;
+                            var btnRect = new Rectangle(btnX, btnY, btnW, btnH);
 
-                            AddTransparentToggleButton(
-                                stampedPdf, page, acroFields,
-                                $"btn_p{pageNum}_{SanitizeFieldName(grp.Id)}_{g}",
-                                new Rectangle(btnX, btnY, btnW, btnH),
-                                targetField);
+                            if (grp.NeedsVectorFallbackIcon)
+                            {
+                                AddVectorIconToggleButton(
+                                    stampedPdf, page, acroFields,
+                                    $"btn_p{pageNum}_{SanitizeFieldName(grp.Id)}_{g}",
+                                    btnRect,
+                                    grp.IsTeacherNotes ? blue : magenta,
+                                    grp.IsTeacherNotes ? "N" : "A",
+                                    buttonFont,
+                                    targetField);
+                            }
+                            else
+                            {
+                                AddTransparentToggleButton(
+                                    stampedPdf, page, acroFields,
+                                    $"btn_p{pageNum}_{SanitizeFieldName(grp.Id)}_{g}",
+                                    btnRect,
+                                    targetField);
+                            }
                         }
 
                         // D. Fallback top-right buttons ONLY for pages without native icons
@@ -391,6 +421,10 @@ namespace BookViewer.Services
             }
         }
 
+        // -------------------------------------------------------------------------
+        // AcroForm & Interactive Widgets
+        // -------------------------------------------------------------------------
+
         private static PdfArray EnsureAcroForm(PdfDocument pdf, PdfFont defaultFont)
         {
             var catalog = pdf.GetCatalog().GetPdfObject();
@@ -445,15 +479,15 @@ namespace BookViewer.Services
 
             if (svgs != null && svgs.Count > 0)
             {
-                canvas.SaveState();
-                canvas.SetStrokeColor(new DeviceRgb(207, 0, 92));
-                canvas.SetLineWidth(1.0f);
                 foreach (var shape in svgs)
                 {
+                    canvas.SaveState();
+                    canvas.SetStrokeColor(shape.StrokeColor);
+                    canvas.SetLineWidth(shape.StrokeWidth);
                     DrawSvgPath(canvas, shape);
                     canvas.Stroke();
+                    canvas.RestoreState();
                 }
-                canvas.RestoreState();
             }
 
             canvas.Release();
@@ -517,6 +551,65 @@ namespace BookViewer.Services
 
             var ap = new PdfDictionary();
             ap.Put(PdfName.N, emptyAp.GetPdfObject().GetIndirectReference());
+            dict.Put(PdfName.AP, ap);
+
+            AttachToggleJavaScript(pdf, dict, targetOverlayFieldName);
+
+            page.AddAnnotation(widget);
+            acroFields.Add(dict.GetIndirectReference());
+        }
+
+        private static void AddVectorIconToggleButton(
+            PdfDocument pdf,
+            PdfPage page,
+            PdfArray acroFields,
+            string fieldName,
+            Rectangle rect,
+            Color bgColor,
+            string letter,
+            PdfFont font,
+            string targetOverlayFieldName)
+        {
+            float w = rect.GetWidth();
+            float h = rect.GetHeight();
+            float r = Math.Min(w, h) / 2f - 0.8f;
+
+            var normalAp = new PdfFormXObject(new Rectangle(0, 0, w, h));
+            var canvas = new PdfCanvas(normalAp, pdf);
+            canvas.SaveState();
+            canvas.SetFillColor(bgColor);
+            canvas.SetStrokeColor(ColorConstants.WHITE);
+            canvas.SetLineWidth(1.2f);
+            canvas.Circle(w / 2f, h / 2f, r);
+            canvas.FillStroke();
+
+            float fontSize = Math.Clamp(h * 0.52f, 8f, 13f);
+            float tx = (w - font.GetWidth(letter, fontSize)) / 2f;
+            float ty = (h - fontSize) / 2f + 1.2f;
+
+            canvas.BeginText();
+            canvas.SetFontAndSize(font, fontSize);
+            canvas.SetFillColor(ColorConstants.WHITE);
+            canvas.MoveText(tx, ty);
+            canvas.ShowText(letter);
+            canvas.EndText();
+            canvas.RestoreState();
+            canvas.Release();
+            normalAp.MakeIndirect(pdf);
+
+            var widget = new PdfWidgetAnnotation(rect);
+            var dict = widget.GetPdfObject();
+            dict.MakeIndirect(pdf);
+
+            dict.Put(PdfName.FT, PdfName.Btn);
+            dict.Put(PdfName.T, new PdfString(fieldName));
+            dict.Put(PdfName.Ff, new PdfNumber(65536)); // PushButton
+            dict.Put(PdfName.F, new PdfNumber(4));      // Visible + Print
+            dict.Put(PdfName.H, PdfName.P);
+            dict.Put(PdfName.P, page.GetPdfObject().GetIndirectReference());
+
+            var ap = new PdfDictionary();
+            ap.Put(PdfName.N, normalAp.GetPdfObject().GetIndirectReference());
             dict.Put(PdfName.AP, ap);
 
             AttachToggleJavaScript(pdf, dict, targetOverlayFieldName);
@@ -601,6 +694,10 @@ namespace BookViewer.Services
             widgetDict.Put(PdfName.AA, aa);
         }
 
+        // -------------------------------------------------------------------------
+        // HTML -> PDF Rendering & Group Extraction
+        // -------------------------------------------------------------------------
+
         private async Task<byte[]> ConvertHtmlToPdfBytesAsync(
             string html,
             PageSize pageSize,
@@ -641,7 +738,87 @@ namespace BookViewer.Services
         private static string SanitizeFieldName(string name) =>
             Regex.Replace(name ?? "fld", @"[^A-Za-z0-9_]", "_");
 
-        private static List<InteractiveGroupSpec> ParseInteractiveGroups(string html, bool wantAnswers, bool includeTeacherNotes)
+        private static string ResolveButtonIconSources(string html, string? pageDir)
+        {
+            if (string.IsNullOrWhiteSpace(pageDir) || !Directory.Exists(pageDir))
+                return html;
+
+            return Regex.Replace(html, @"<img\b[^>]*>", m =>
+            {
+                string tag = m.Value;
+                string cls = GetHtmlAttr(tag, "class") ?? "";
+                if (!Regex.IsMatch(cls, @"\b(has2btn|redbtn|hsgbtn)\b", RegexOptions.IgnoreCase))
+                    return tag;
+
+                string? src = GetHtmlAttr(tag, "src");
+                if (string.IsNullOrWhiteSpace(src) ||
+                    src.StartsWith("file://", StringComparison.OrdinalIgnoreCase) ||
+                    src.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+                    return tag;
+
+                string? resolved = TryFindLocalAssetPath(src, pageDir);
+                if (resolved == null)
+                    return tag;
+
+                string fileUri = new Uri(resolved).AbsoluteUri;
+                return Regex.Replace(tag, @"\bsrc\s*=\s*[""'][^""']*[""']", $@"src=""{fileUri}""", RegexOptions.IgnoreCase);
+            }, RegexOptions.IgnoreCase);
+        }
+
+        private static string? TryFindLocalAssetPath(string src, string? pageDir)
+        {
+            if (string.IsNullOrWhiteSpace(src)) return null;
+
+            if (src.StartsWith("file://", StringComparison.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    var localPath = new Uri(src).LocalPath;
+                    return File.Exists(localPath) ? localPath : null;
+                }
+                catch { return null; }
+            }
+
+            if (src.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                src.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    var uriPath = new Uri(src).AbsolutePath.TrimStart('/');
+                    src = uriPath;
+                }
+                catch { return null; }
+            }
+
+            if (string.IsNullOrWhiteSpace(pageDir)) return null;
+
+            string rel = src.TrimStart('/', '\\').Replace('/', Path.DirectorySeparatorChar);
+            string? dir = Path.GetFullPath(pageDir);
+
+            for (int depth = 0; depth < 4 && !string.IsNullOrEmpty(dir); depth++)
+            {
+                string candidate = Path.GetFullPath(Path.Combine(dir, rel));
+                if (File.Exists(candidate))
+                    return candidate;
+
+                string fileNameOnly = Path.GetFileName(rel);
+                if (!string.IsNullOrEmpty(fileNameOnly))
+                {
+                    string inImages = Path.Combine(dir, "images", fileNameOnly);
+                    if (File.Exists(inImages)) return inImages;
+                }
+
+                dir = Directory.GetParent(dir)?.FullName;
+            }
+
+            return null;
+        }
+
+        private static List<InteractiveGroupSpec> ParseInteractiveGroups(
+            string html,
+            bool wantAnswers,
+            bool includeTeacherNotes,
+            string? pageDir)
         {
             // 1. Index <hsg id="..."> -> all <hastext linkname="..."> children
             var hsgMap = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
@@ -713,20 +890,248 @@ namespace BookViewer.Services
                 if (TryGetAttr(tag, "width", out float aw) && aw > 0) wPx = aw;
                 if (TryGetAttr(tag, "height", out float ah) && ah > 0) hPx = ah;
 
+                string? src = GetHtmlAttr(tag, "src");
+                bool hasLocalIcon = TryFindLocalAssetPath(src ?? "", pageDir) != null;
+
                 groups.Add(new InteractiveGroupSpec
                 {
                     Id = GetHtmlAttr(tag, "id") ?? $"grp_{groups.Count}",
+                    OriginalImgTag = tag,
                     LeftPx = leftPx.Value,
                     TopPx = topPx.Value,
                     WidthPx = wPx,
                     HeightPx = hPx,
                     IsTeacherNotes = isNotes,
+                    NeedsVectorFallbackIcon = !hasLocalIcon,
                     TargetLinkNames = targets
                 });
             }
 
             return groups;
         }
+
+        private static string BuildBasePageHtml(
+            string html,
+            List<InteractiveGroupSpec> visibleGroups,
+            float widthPx,
+            float heightPx,
+            float pxToPt)
+        {
+            var visibleMap = new Dictionary<string, InteractiveGroupSpec>(StringComparer.Ordinal);
+            foreach (var g in visibleGroups)
+            {
+                if (!string.IsNullOrEmpty(g.OriginalImgTag))
+                    visibleMap[g.OriginalImgTag] = g;
+            }
+
+            // Explicitly unhide active icons and hide inactive ones inline (avoids iText :not() bugs)
+            string processed = Regex.Replace(html, @"<img\b[^>]*>", m =>
+            {
+                string tag = m.Value;
+                string cls = GetHtmlAttr(tag, "class") ?? "";
+                bool isBtn = Regex.IsMatch(cls, @"\b(has2btn|redbtn|hsgbtn|hideBtn)\b", RegexOptions.IgnoreCase);
+                if (!isBtn) return tag;
+
+                if (visibleMap.TryGetValue(tag, out var grp) && !grp.NeedsVectorFallbackIcon)
+                {
+                    string updated = Regex.Replace(tag, @"display\s*:\s*none\s*;?", "", RegexOptions.IgnoreCase);
+                    string wStr = F(grp.WidthPx);
+                    string hStr = F(grp.HeightPx);
+
+                    if (Regex.IsMatch(updated, @"\bstyle\s*=\s*[""']", RegexOptions.IgnoreCase))
+                    {
+                        updated = Regex.Replace(
+                            updated,
+                            @"\bstyle\s*=\s*([""'])([^""']*)\1",
+                            sm => $@"style=""{sm.Groups[2].Value}; display: block !important; visibility: visible !important; width: {wStr}px; height: {hStr}px; z-index: 9999;""",
+                            RegexOptions.IgnoreCase);
+                    }
+                    return updated;
+                }
+
+                // Hide inactive buttons or buttons rendered with vector fallback icon
+                if (Regex.IsMatch(tag, @"\bstyle\s*=\s*[""']", RegexOptions.IgnoreCase))
+                {
+                    return Regex.Replace(
+                        tag,
+                        @"\bstyle\s*=\s*([""'])([^""']*)\1",
+                        sm => $@"style=""{sm.Groups[2].Value}; display: none !important; visibility: hidden !important;""",
+                        RegexOptions.IgnoreCase);
+                }
+
+                return tag.Insert(tag.Length - 1, @" style=""display: none !important; visibility: hidden !important;""");
+            }, RegexOptions.IgnoreCase);
+
+            string wPx = widthPx.ToString("0.###", CultureInfo.InvariantCulture);
+            string hPx = heightPx.ToString("0.###", CultureInfo.InvariantCulture);
+            string wPt = (widthPx * pxToPt).ToString("0.###", CultureInfo.InvariantCulture);
+            string hPt = (heightPx * pxToPt).ToString("0.###", CultureInfo.InvariantCulture);
+
+            var css = $@"
+<style>
+    @page {{ size: {wPt}pt {hPt}pt; margin: 0 !important; }}
+    html, body {{ margin: 0 !important; padding: 0 !important; width: {wPx}px !important; height: {hPx}px !important; overflow: hidden !important; background: #fff !important; position: relative !important; }}
+    .page-container, #rez {{ position: relative !important; top: 0 !important; left: 0 !important; width: {wPx}px !important; height: {hPx}px !important; margin: 0 !important; padding: 0 !important; transform: none !important; overflow: hidden !important; }}
+    .bgcls {{ width: {wPx}px !important; height: {hPx}px !important; top: 0 !important; left: 0 !important; }}
+    img.bgcls {{ width: 100% !important; height: 100% !important; display: block !important; }}
+    pane.ori, pane.redAnswer, .tbred, .tbnote, hsg, .HSGroupPop {{ display: none !important; visibility: hidden !important; }}
+</style>";
+
+            return InjectStyleIntoHead(processed, css);
+        }
+
+        private (string? OverlayHtml, List<SvgOverlay> Svgs) BuildGroupOverlayContent(
+            string html,
+            InteractiveGroupSpec group,
+            float widthPx,
+            float heightPx,
+            float pageHeightPt,
+            float pxToPt)
+        {
+            var paneMatch = Regex.Match(
+                html,
+                @"(<pane\b[^>]*\bclass\s*=\s*[""'][^""']*\bredAnswer\b[^""']*[""'][^>]*>)([\s\S]*?)(</pane>)",
+                RegexOptions.IgnoreCase);
+
+            if (!paneMatch.Success)
+                return (null, new List<SvgOverlay>());
+
+            string inner = paneMatch.Groups[2].Value;
+            var defaultColor = group.IsTeacherNotes ? new DeviceRgb(41, 103, 179) : new DeviceRgb(207, 0, 92);
+            var keptHtml = new StringBuilder();
+            var groupSvgs = new List<SvgOverlay>();
+
+            foreach (string element in ExtractTopLevelElements(inner))
+            {
+                bool belongsToGroup = group.TargetLinkNames.Any(link =>
+                    Regex.IsMatch(element, $@"\bname\s*=\s*[""']{Regex.Escape(link)}[""']", RegexOptions.IgnoreCase));
+
+                if (!belongsToGroup)
+                    continue;
+
+                // Extract all <svg> blocks to render natively at exact PDF coordinates (never via pdfHTML)
+                if (element.IndexOf("<svg", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    groupSvgs.AddRange(ExtractSvgOverlaysFromSnippet(element, pageHeightPt, pxToPt, defaultColor));
+                }
+
+                // Strip <svg>...</svg> so pdfHTML never dumps mispositioned SVGs at (0, 0)
+                string withoutSvg = Regex.Replace(element, @"<svg\b[^>]*>[\s\S]*?</svg>", "", RegexOptions.IgnoreCase).Trim();
+                if (!string.IsNullOrWhiteSpace(withoutSvg))
+                {
+                    string visibleSnippet = Regex.Replace(withoutSvg, @"display\s*:\s*none\s*;?", "", RegexOptions.IgnoreCase);
+                    keptHtml.Append(visibleSnippet);
+                }
+            }
+
+            if (keptHtml.Length == 0)
+                return (null, groupSvgs);
+
+            string filteredHtml = html.Substring(0, paneMatch.Groups[2].Index)
+                + keptHtml
+                + html.Substring(paneMatch.Groups[2].Index + paneMatch.Groups[2].Length);
+
+            string wPx = widthPx.ToString("0.###", CultureInfo.InvariantCulture);
+            string hPx = heightPx.ToString("0.###", CultureInfo.InvariantCulture);
+            string wPt = (widthPx * pxToPt).ToString("0.###", CultureInfo.InvariantCulture);
+            string hPt = (heightPx * pxToPt).ToString("0.###", CultureInfo.InvariantCulture);
+
+            var css = $@"
+<style>
+    @page {{ size: {wPt}pt {hPt}pt; margin: 0 !important; }}
+    html, body {{ margin: 0 !important; padding: 0 !important; width: {wPx}px !important; height: {hPx}px !important; overflow: hidden !important; background: transparent !important; position: relative !important; }}
+    .page-container, #rez {{ position: relative !important; top: 0 !important; left: 0 !important; width: {wPx}px !important; height: {hPx}px !important; margin: 0 !important; padding: 0 !important; transform: none !important; overflow: hidden !important; background: transparent !important; }}
+    .bgcls, pane.ori, pane.base, hsg, .HSGroupPop, img.has2btn, img.redbtn, img.hsgbtn, .hideBtn, svg {{ display: none !important; visibility: hidden !important; }}
+    pane.redAnswer {{ display: block !important; visibility: visible !important; position: absolute !important; top: 0 !important; left: 0 !important; width: 100% !important; height: 100% !important; }}
+    .tbred, .tbnote {{ display: block !important; visibility: visible !important; }}
+</style>";
+
+            return (InjectStyleIntoHead(filteredHtml, css), groupSvgs);
+        }
+
+        private static List<string> ExtractTopLevelElements(string html)
+        {
+            var result = new List<string>();
+            var voidTags = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "img", "br", "hr", "input", "meta", "link", "source", "area", "col", "embed", "param", "track", "wbr"
+            };
+
+            var tagRegex = new Regex(@"<(/?)([A-Za-z][A-Za-z0-9:-]*)\b[^>]*?(/?)>", RegexOptions.Singleline);
+            int depth = 0;
+            int startIdx = -1;
+
+            foreach (Match m in tagRegex.Matches(html))
+            {
+                bool isClosing = m.Groups[1].Value == "/";
+                string tagName = m.Groups[2].Value;
+                bool isSelfClosing = m.Groups[3].Value == "/" || voidTags.Contains(tagName);
+
+                if (isClosing)
+                {
+                    if (depth > 0)
+                    {
+                        depth--;
+                        if (depth == 0 && startIdx >= 0)
+                        {
+                            result.Add(html.Substring(startIdx, (m.Index + m.Length) - startIdx));
+                            startIdx = -1;
+                        }
+                    }
+                }
+                else if (isSelfClosing)
+                {
+                    if (depth == 0)
+                        result.Add(m.Value);
+                }
+                else
+                {
+                    if (depth == 0)
+                        startIdx = m.Index;
+                    depth++;
+                }
+            }
+
+            return result;
+        }
+
+        private static string InjectFallbackOverlayPdfCss(string html, float widthPx, float heightPx, float pxToPt, bool isNotes)
+        {
+            string wPx = widthPx.ToString("0.###", CultureInfo.InvariantCulture);
+            string hPx = heightPx.ToString("0.###", CultureInfo.InvariantCulture);
+            string wPt = (widthPx * pxToPt).ToString("0.###", CultureInfo.InvariantCulture);
+            string hPt = (heightPx * pxToPt).ToString("0.###", CultureInfo.InvariantCulture);
+
+            string showSel = isNotes ? ".tbnote" : ".tbred";
+            string hideSel = isNotes ? ".tbred" : ".tbnote";
+
+            var css = $@"
+<style>
+    @page {{ size: {wPt}pt {hPt}pt; margin: 0 !important; }}
+    html, body {{ margin: 0 !important; padding: 0 !important; width: {wPx}px !important; height: {hPx}px !important; overflow: hidden !important; background: transparent !important; position: relative !important; }}
+    .page-container, #rez {{ position: relative !important; top: 0 !important; left: 0 !important; width: {wPx}px !important; height: {hPx}px !important; margin: 0 !important; padding: 0 !important; transform: none !important; overflow: hidden !important; background: transparent !important; }}
+    .bgcls, pane.ori, pane.base, hsg, .HSGroupPop, img.has2btn, img.redbtn, img.hsgbtn, .hideBtn, svg, {hideSel} {{ display: none !important; visibility: hidden !important; }}
+    pane.redAnswer {{ display: block !important; visibility: visible !important; position: absolute !important; top: 0 !important; left: 0 !important; width: 100% !important; height: 100% !important; }}
+    {showSel} {{ display: block !important; visibility: visible !important; }}
+</style>";
+
+            return InjectStyleIntoHead(html, css);
+        }
+
+        private static string InjectStyleIntoHead(string html, string css)
+        {
+            if (html.Contains("</head>", StringComparison.OrdinalIgnoreCase))
+                return Regex.Replace(html, "</head>", css + "</head>", RegexOptions.IgnoreCase);
+
+            if (html.Contains("<head>", StringComparison.OrdinalIgnoreCase))
+                return Regex.Replace(html, "<head>", "<head>" + css, RegexOptions.IgnoreCase);
+
+            return css + html;
+        }
+
+        // -------------------------------------------------------------------------
+        // Links, Jumps & Bookmarks
+        // -------------------------------------------------------------------------
 
         private async Task<List<ResourceLinkSpec>> ExtractResourceLinksAsync(string stepFilePath, string html, float pageHeightPt, float pxToPt)
         {
@@ -993,22 +1398,64 @@ namespace BookViewer.Services
             return html;
         }
 
-        private List<SvgOverlay> ExtractSvgAnswerOverlays(string html, float pageHeight, float pxToPt)
+        // -------------------------------------------------------------------------
+        // Native Vector SVG Extraction & Drawing
+        // -------------------------------------------------------------------------
+
+        private List<SvgOverlay> ExtractSvgOverlaysFromHtml(
+            string html,
+            string requiredClass,
+            float pageHeightPt,
+            float pxToPt,
+            DeviceRgb defaultColor)
+        {
+            var paneMatch = Regex.Match(
+                html,
+                @"<pane\b[^>]*\bclass\s*=\s*[""'][^""']*\bredAnswer\b[^""']*[""'][^>]*>([\s\S]*?)</pane>",
+                RegexOptions.IgnoreCase);
+
+            string scope = paneMatch.Success ? paneMatch.Groups[1].Value : html;
+            return ExtractSvgOverlaysFromSnippet(scope, pageHeightPt, pxToPt, defaultColor, requiredClass);
+        }
+
+        private List<SvgOverlay> ExtractSvgOverlaysFromSnippet(
+            string snippet,
+            float pageHeightPt,
+            float pxToPt,
+            DeviceRgb defaultColor,
+            string? requiredClass = null)
         {
             var list = new List<SvgOverlay>();
             var seen = new HashSet<string>(StringComparer.Ordinal);
-            var svgRegex = new Regex(@"<svg\b(?<tag>[^>]*\bclass=[""'][^""']*\btbred\b[^""']*[""'][^>]*)>(?<content>[\s\S]*?)</svg>", RegexOptions.IgnoreCase);
 
-            foreach (Match sm in svgRegex.Matches(html))
+            // Check if an outer wrapper (e.g. <div>) carries left/top for an inner <svg>
+            float wrapperLeftPx = 0f, wrapperTopPx = 0f;
+            var outerTag = Regex.Match(snippet, @"^\s*<(?!svg\b)[A-Za-z][A-Za-z0-9:-]*\b[^>]*>", RegexOptions.IgnoreCase);
+            if (outerTag.Success)
+            {
+                string outerStyle = GetHtmlAttr(outerTag.Value, "style") ?? "";
+                wrapperLeftPx = TryParseStylePx(outerStyle, "left") ?? 0f;
+                wrapperTopPx = TryParseStylePx(outerStyle, "top") ?? 0f;
+            }
+
+            var svgRegex = new Regex(@"<svg\b(?<tag>[^>]*)>(?<content>[\s\S]*?)</svg>", RegexOptions.IgnoreCase);
+            foreach (Match sm in svgRegex.Matches(snippet))
             {
                 string tag = sm.Groups["tag"].Value;
                 string content = sm.Groups["content"].Value;
-                float leftPx = 0f, topPx = 0f, widthPx = 82f, heightPx = 32f;
 
-                if (Regex.Match(tag, @"(?:^|[;""'\s])left\s*:\s*(-?[\d\.]+)\s*(?:px)?", RegexOptions.IgnoreCase) is { Success: true } lm && TryParseFloat(lm.Groups[1].Value, out float pl)) leftPx = pl;
-                if (Regex.Match(tag, @"(?:^|[;""'\s])top\s*:\s*(-?[\d\.]+)\s*(?:px)?", RegexOptions.IgnoreCase) is { Success: true } tm && TryParseFloat(tm.Groups[1].Value, out float pt)) topPx = pt;
-                if (Regex.Match(tag, @"\bwidth\s*(?:=|:)\s*[""']?([\d\.]+)\s*(?:px)?", RegexOptions.IgnoreCase) is { Success: true } wm && TryParseFloat(wm.Groups[1].Value, out float pw) && pw > 0) widthPx = pw;
-                if (Regex.Match(tag, @"\bheight\s*(?:=|:)\s*[""']?([\d\.]+)\s*(?:px)?", RegexOptions.IgnoreCase) is { Success: true } hm && TryParseFloat(hm.Groups[1].Value, out float ph) && ph > 0) heightPx = ph;
+                if (!string.IsNullOrEmpty(requiredClass) &&
+                    !Regex.IsMatch(tag, $@"\bclass\s*=\s*[""'][^""']*\b{Regex.Escape(requiredClass)}\b", RegexOptions.IgnoreCase))
+                    continue;
+
+                string style = GetHtmlAttr(tag, "style") ?? "";
+                float leftPx = TryParseStylePx(style, "left") ?? wrapperLeftPx;
+                float topPx = TryParseStylePx(style, "top") ?? wrapperTopPx;
+
+                float widthPx = TryParseStylePx(style, "width") ?? 0f;
+                float heightPx = TryParseStylePx(style, "height") ?? 0f;
+                if (widthPx <= 0 && TryGetAttr(tag, "width", out float aw) && aw > 0) widthPx = aw;
+                if (heightPx <= 0 && TryGetAttr(tag, "height", out float ah) && ah > 0) heightPx = ah;
 
                 var tr = Regex.Match(tag, @"transform\s*:\s*translate\(\s*(-?[\d\.]+)(?:px)?(?:\s*,\s*(-?[\d\.]+)(?:px)?)?\s*\)", RegexOptions.IgnoreCase);
                 if (tr.Success)
@@ -1017,22 +1464,84 @@ namespace BookViewer.Services
                     if (tr.Groups[2].Success && TryParseFloat(tr.Groups[2].Value, out float ty)) topPx += ty;
                 }
 
-                float x = leftPx * pxToPt, y = pageHeight - ((topPx + heightPx) * pxToPt), w = widthPx * pxToPt, h = heightPx * pxToPt;
-                float vbW = widthPx, vbH = heightPx;
-
+                float vbX = 0f, vbY = 0f, vbW = widthPx > 0 ? widthPx : 82f, vbH = heightPx > 0 ? heightPx : 32f;
                 var vb = Regex.Match(tag, @"\bviewBox=[""']\s*(-?[\d\.]+)[,\s]+(-?[\d\.]+)[,\s]+([\d\.]+)[,\s]+([\d\.]+)\s*[""']", RegexOptions.IgnoreCase);
-                if (vb.Success && TryParseFloat(vb.Groups[3].Value, out float pvw) && pvw > 0 && TryParseFloat(vb.Groups[4].Value, out float pvh) && pvh > 0)
+                if (vb.Success &&
+                    TryParseFloat(vb.Groups[1].Value, out float pvx) &&
+                    TryParseFloat(vb.Groups[2].Value, out float pvy) &&
+                    TryParseFloat(vb.Groups[3].Value, out float pvw) && pvw > 0 &&
+                    TryParseFloat(vb.Groups[4].Value, out float pvh) && pvh > 0)
                 {
-                    vbW = pvw; vbH = pvh;
+                    vbX = pvx; vbY = pvy; vbW = pvw; vbH = pvh;
+                    if (widthPx <= 0) widthPx = vbW;
+                    if (heightPx <= 0) heightPx = vbH;
                 }
+
+                if (widthPx <= 0) widthPx = 82f;
+                if (heightPx <= 0) heightPx = 32f;
+
+                float x = leftPx * pxToPt;
+                float y = pageHeightPt - ((topPx + heightPx) * pxToPt);
+                float w = widthPx * pxToPt;
+                float h = heightPx * pxToPt;
+
+                DeviceRgb strokeColor = ParseStrokeColor(content, tag) ?? defaultColor;
+                float strokeWidth = ParseStrokeWidth(content, tag, pxToPt);
 
                 foreach (var d in ExtractAllShapePaths(content))
                 {
                     if (!seen.Add($"{leftPx:0.##}|{topPx:0.##}|{widthPx:0.##}|{heightPx:0.##}|{d}")) continue;
-                    list.Add(new SvgOverlay { PathD = d, X = x, Y = y, W = w, H = h, ScaleX = w / vbW, ScaleY = h / vbH });
+                    list.Add(new SvgOverlay
+                    {
+                        PathD = d,
+                        X = x,
+                        Y = y,
+                        W = w,
+                        H = h,
+                        ViewBoxX = vbX,
+                        ViewBoxY = vbY,
+                        ScaleX = w / vbW,
+                        ScaleY = h / vbH,
+                        StrokeColor = strokeColor,
+                        StrokeWidth = strokeWidth
+                    });
                 }
             }
             return list;
+        }
+
+        private static DeviceRgb? ParseStrokeColor(string svgContent, string svgTag)
+        {
+            string combined = svgContent + " " + svgTag;
+            var hex = Regex.Match(combined, @"\bstroke\s*(?:=|:)\s*[""']?#([0-9A-Fa-f]{6})\b", RegexOptions.IgnoreCase);
+            if (hex.Success)
+            {
+                string h = hex.Groups[1].Value;
+                int r = Convert.ToInt32(h.Substring(0, 2), 16);
+                int g = Convert.ToInt32(h.Substring(2, 2), 16);
+                int b = Convert.ToInt32(h.Substring(4, 2), 16);
+                return new DeviceRgb(r, g, b);
+            }
+
+            var rgb = Regex.Match(combined, @"\bstroke\s*(?:=|:)\s*[""']?rgb\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)", RegexOptions.IgnoreCase);
+            if (rgb.Success &&
+                int.TryParse(rgb.Groups[1].Value, out int rr) &&
+                int.TryParse(rgb.Groups[2].Value, out int gg) &&
+                int.TryParse(rgb.Groups[3].Value, out int bb))
+            {
+                return new DeviceRgb(rr, gg, bb);
+            }
+
+            return null;
+        }
+
+        private static float ParseStrokeWidth(string svgContent, string svgTag, float pxToPt)
+        {
+            string combined = svgContent + " " + svgTag;
+            var m = Regex.Match(combined, @"\bstroke-width\s*(?:=|:)\s*[""']?([\d\.]+)", RegexOptions.IgnoreCase);
+            if (m.Success && TryParseFloat(m.Groups[1].Value, out float sw) && sw > 0)
+                return Math.Clamp(sw * pxToPt, 0.75f, 4f);
+            return 1.2f;
         }
 
         private static IEnumerable<string> ExtractAllShapePaths(string svgContent)
@@ -1097,7 +1606,7 @@ namespace BookViewer.Services
         private static bool TryGetAttr(string attrs, string name, out float value)
         {
             value = 0f;
-            var match = Regex.Match(attrs, $@"\b{Regex.Escape(name)}=[""'](-?[\d\.]+)[""']", RegexOptions.IgnoreCase);
+            var match = Regex.Match(attrs, $@"\b{Regex.Escape(name)}=[""'](-?[\d\.]+)(?:px)?[""']", RegexOptions.IgnoreCase);
             return match.Success && float.TryParse(match.Groups[1].Value, NumberStyles.Any, CultureInfo.InvariantCulture, out value);
         }
 
@@ -1112,8 +1621,8 @@ namespace BookViewer.Services
                 float? lastCX = null, lastCY = null, lastQX = null, lastQY = null;
                 bool startNew = true;
 
-                float ToX(float sx) => shape.X + sx * shape.ScaleX;
-                float ToY(float sy) => shape.Y + shape.H - (sy * shape.ScaleY);
+                float ToX(float sx) => shape.X + (sx - shape.ViewBoxX) * shape.ScaleX;
+                float ToY(float sy) => shape.Y + shape.H - ((sy - shape.ViewBoxY) * shape.ScaleY);
 
                 int i = 0;
                 char cmd = '\0';
@@ -1319,139 +1828,18 @@ namespace BookViewer.Services
             return provider;
         }
 
-        private static string InjectBasePdfCss(
-            string html,
-            float widthPx,
-            float heightPx,
-            float pxToPt,
-            bool showAnswerIcons,
-            bool showTeacherNoteIcons)
-        {
-            string wPx = widthPx.ToString("0.###", CultureInfo.InvariantCulture);
-            string hPx = heightPx.ToString("0.###", CultureInfo.InvariantCulture);
-            string wPt = (widthPx * pxToPt).ToString("0.###", CultureInfo.InvariantCulture);
-            string hPt = (heightPx * pxToPt).ToString("0.###", CultureInfo.InvariantCulture);
-
-            var iconRules = new StringBuilder();
-            iconRules.AppendLine("img.has2btn, img.redbtn, img.hsgbtn, .hideBtn { display: none !important; visibility: hidden !important; }");
-            if (showAnswerIcons)
-            {
-                iconRules.AppendLine(@"img.has2btn:not(.hideBtn):not([redanswertype=""teacherNotes""]), img.redbtn:not(.hideBtn):not([redanswertype=""teacherNotes""]), img.hsgbtn:not(.hideBtn):not([redanswertype=""teacherNotes""]) { display: block !important; visibility: visible !important; }");
-            }
-            if (showTeacherNoteIcons)
-            {
-                iconRules.AppendLine(@"img.has2btn[redanswertype=""teacherNotes""]:not(.hideBtn), img.redbtn[redanswertype=""teacherNotes""]:not(.hideBtn), img.hsgbtn[redanswertype=""teacherNotes""]:not(.hideBtn) { display: block !important; visibility: visible !important; }");
-            }
-
-            var css = $@"
-<style>
-    @page {{ size: {wPt}pt {hPt}pt; margin: 0 !important; }}
-    html, body {{ margin: 0 !important; padding: 0 !important; width: {wPx}px !important; height: {hPx}px !important; overflow: hidden !important; background: #fff !important; position: relative !important; }}
-    .page-container, #rez {{ position: relative !important; top: 0 !important; left: 0 !important; width: {wPx}px !important; height: {hPx}px !important; margin: 0 !important; padding: 0 !important; transform: none !important; overflow: hidden !important; }}
-    .bgcls {{ width: {wPx}px !important; height: {hPx}px !important; top: 0 !important; left: 0 !important; }}
-    img.bgcls {{ width: 100% !important; height: 100% !important; display: block !important; }}
-    pane.ori, pane.redAnswer, .tbred, .tbnote, hsg, .HSGroupPop {{ display: none !important; visibility: hidden !important; }}
-    {iconRules}
-</style>";
-
-            return InjectStyleIntoHead(html, css);
-        }
-
-        private static string? BuildGroupOverlayHtml(
-            string html,
-            InteractiveGroupSpec group,
-            float widthPx,
-            float heightPx,
-            float pxToPt)
-        {
-            var paneMatch = Regex.Match(
-                html,
-                @"(<pane\b[^>]*\bclass\s*=\s*[""'][^""']*\bredAnswer\b[^""']*[""'][^>]*>)([\s\S]*?)(</pane>)",
-                RegexOptions.IgnoreCase);
-
-            if (!paneMatch.Success)
-                return null;
-
-            string inner = paneMatch.Groups[2].Value;
-            var kept = new StringBuilder();
-
-            foreach (Match el in Regex.Matches(inner, @"<(div|svg|span|p)\b[^>]*>[\s\S]*?</\1>|<img\b[^>]*>", RegexOptions.IgnoreCase))
-            {
-                string snippet = el.Value;
-                bool belongsToGroup = group.TargetLinkNames.Any(link =>
-                    Regex.IsMatch(snippet, $@"\bname\s*=\s*[""']{Regex.Escape(link)}[""']", RegexOptions.IgnoreCase));
-
-                if (!belongsToGroup)
-                    continue;
-
-                string visibleSnippet = Regex.Replace(snippet, @"display\s*:\s*none\s*;?", "", RegexOptions.IgnoreCase);
-                kept.Append(visibleSnippet);
-            }
-
-            if (kept.Length == 0)
-                return null;
-
-            string filteredHtml = html.Substring(0, paneMatch.Groups[2].Index)
-                + kept
-                + html.Substring(paneMatch.Groups[2].Index + paneMatch.Groups[2].Length);
-
-            string wPx = widthPx.ToString("0.###", CultureInfo.InvariantCulture);
-            string hPx = heightPx.ToString("0.###", CultureInfo.InvariantCulture);
-            string wPt = (widthPx * pxToPt).ToString("0.###", CultureInfo.InvariantCulture);
-            string hPt = (heightPx * pxToPt).ToString("0.###", CultureInfo.InvariantCulture);
-
-            var css = $@"
-<style>
-    @page {{ size: {wPt}pt {hPt}pt; margin: 0 !important; }}
-    html, body {{ margin: 0 !important; padding: 0 !important; width: {wPx}px !important; height: {hPx}px !important; overflow: hidden !important; background: transparent !important; position: relative !important; }}
-    .page-container, #rez {{ position: relative !important; top: 0 !important; left: 0 !important; width: {wPx}px !important; height: {hPx}px !important; margin: 0 !important; padding: 0 !important; transform: none !important; overflow: hidden !important; background: transparent !important; }}
-    .bgcls, pane.ori, pane.base, hsg, .HSGroupPop, img.has2btn, img.redbtn, img.hsgbtn, .hideBtn {{ display: none !important; visibility: hidden !important; }}
-    pane.redAnswer {{ display: block !important; visibility: visible !important; position: absolute !important; top: 0 !important; left: 0 !important; width: 100% !important; height: 100% !important; }}
-    .tbred, .tbnote {{ display: block !important; visibility: visible !important; }}
-</style>";
-
-            return InjectStyleIntoHead(filteredHtml, css);
-        }
-
-        private static string InjectFallbackOverlayPdfCss(string html, float widthPx, float heightPx, float pxToPt, bool isNotes)
-        {
-            string wPx = widthPx.ToString("0.###", CultureInfo.InvariantCulture);
-            string hPx = heightPx.ToString("0.###", CultureInfo.InvariantCulture);
-            string wPt = (widthPx * pxToPt).ToString("0.###", CultureInfo.InvariantCulture);
-            string hPt = (heightPx * pxToPt).ToString("0.###", CultureInfo.InvariantCulture);
-
-            string showSel = isNotes ? ".tbnote" : ".tbred";
-            string hideSel = isNotes ? ".tbred" : ".tbnote";
-
-            var css = $@"
-<style>
-    @page {{ size: {wPt}pt {hPt}pt; margin: 0 !important; }}
-    html, body {{ margin: 0 !important; padding: 0 !important; width: {wPx}px !important; height: {hPx}px !important; overflow: hidden !important; background: transparent !important; position: relative !important; }}
-    .page-container, #rez {{ position: relative !important; top: 0 !important; left: 0 !important; width: {wPx}px !important; height: {hPx}px !important; margin: 0 !important; padding: 0 !important; transform: none !important; overflow: hidden !important; background: transparent !important; }}
-    .bgcls, pane.ori, pane.base, hsg, .HSGroupPop, img.has2btn, img.redbtn, img.hsgbtn, .hideBtn, {hideSel} {{ display: none !important; visibility: hidden !important; }}
-    pane.redAnswer {{ display: block !important; visibility: visible !important; position: absolute !important; top: 0 !important; left: 0 !important; width: 100% !important; height: 100% !important; }}
-    {showSel} {{ display: block !important; visibility: visible !important; }}
-</style>";
-
-            return InjectStyleIntoHead(html, css);
-        }
-
-        private static string InjectStyleIntoHead(string html, string css)
-        {
-            if (html.Contains("</head>", StringComparison.OrdinalIgnoreCase))
-                return Regex.Replace(html, "</head>", css + "</head>", RegexOptions.IgnoreCase);
-
-            if (html.Contains("<head>", StringComparison.OrdinalIgnoreCase))
-                return Regex.Replace(html, "<head>", "<head>" + css, RegexOptions.IgnoreCase);
-
-            return css + html;
-        }
-
         private async Task<string> ExtractBase64ImagesAsync(string html, string tempDir, int pageIndex)
         {
             foreach (Match match in Regex.Matches(html, @"src=""(data:image/([^;]+);base64,([^""]+))""", RegexOptions.IgnoreCase))
             {
-                var filePath = Path.Combine(tempDir, $"img_{pageIndex}_{Guid.NewGuid():N}.{match.Groups[2].Value}");
+                string ext = match.Groups[2].Value.ToLowerInvariant() switch
+                {
+                    "svg+xml" => "svg",
+                    "jpeg" => "jpg",
+                    var other => other
+                };
+
+                var filePath = Path.Combine(tempDir, $"img_{pageIndex}_{Guid.NewGuid():N}.{ext}");
                 try
                 {
                     await File.WriteAllBytesAsync(filePath, Convert.FromBase64String(match.Groups[3].Value));
