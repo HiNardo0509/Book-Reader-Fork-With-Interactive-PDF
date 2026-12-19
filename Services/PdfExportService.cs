@@ -48,6 +48,14 @@ namespace BookViewer.Services
             public float Height { get; set; } = 28f;
         }
 
+        private sealed class RenderedPageData
+        {
+            public byte[] PdfBytes { get; set; } = Array.Empty<byte>();
+            public string FilePath { get; set; } = "";
+            public List<SvgOverlay> Svgs { get; set; } = new();
+            public List<ResourceLinkSpec> Links { get; set; } = new();
+        }
+
         public async Task ExportBookAsPdfAsync(
             string outputPath,
             bool includeAnswers,
@@ -55,10 +63,12 @@ namespace BookViewer.Services
             bool includeStudentAnswers)
         {
             var tempDir = Path.Combine(Path.GetTempPath(), "BookViewerPdfExport");
+            string stage = "init";
+            _extractedFontPath = null;
 
             try
             {
-                var pageFiles = _bookService.PageFiles;
+                var pageFiles = _bookService?.PageFiles;
                 var totalPages = pageFiles?.Count ?? 0;
                 if (totalPages == 0 || pageFiles == null)
                 {
@@ -77,23 +87,33 @@ namespace BookViewer.Services
                 Directory.CreateDirectory(tempDir);
 
                 const float pxToPt = 0.75f;
-                var pdfStreams = new List<byte[]>();
+                var renderedPages = new List<RenderedPageData>(totalPages);
 
+                // 1. Render each HTML page to its own clean PDF byte array
                 for (int i = 0; i < totalPages; i++)
                 {
-                    OnProgress?.Invoke(this, (int)((i / (double)totalPages) * 100));
+                    stage = $"page {i + 1}: render html";
+                    OnProgress?.Invoke(this, (int)((i / (double)totalPages) * 85));
 
                     var filePath = pageFiles[i];
 
-                    string html = await _bookService.BuildPageHtmlForRenderAsync(
+                    string html = await _bookService!.BuildPageHtmlForRenderAsync(
                         filePath, includeAnswers, includeTeacherNotes, includeStudentAnswers) ?? "";
 
                     var (htmlWidthPx, htmlHeightPx) = ExtractPageDimensions(html);
                     var pageSize = new PageSize(htmlWidthPx * pxToPt, htmlHeightPx * pxToPt);
 
+                    stage = $"page {i + 1}: extract links";
                     var resourceLinks = await ExtractResourceLinksAsync(filePath, html, pageSize.GetHeight(), pxToPt);
                     var htmlWebLinks = ExtractHtmlWebLinks(html, pageSize.GetHeight(), pxToPt);
+                    var allLinks = resourceLinks.Concat(htmlWebLinks).ToList();
 
+                    stage = $"page {i + 1}: extract svgs";
+                    var svgs = includeAnswers
+                        ? ExtractAnswerPositions(html, pageSize.GetHeight(), pxToPt).Svgs
+                        : new List<SvgOverlay>();
+
+                    stage = $"page {i + 1}: prepare html";
                     html = InjectPdfCss(html, htmlWidthPx, htmlHeightPx, pxToPt, includeTeacherNotes, includeStudentAnswers);
                     html = await ExtractBase64ImagesAsync(html, tempDir, i);
                     html = SanitizeUrisForAndroid(html);
@@ -101,7 +121,7 @@ namespace BookViewer.Services
                     var fontProvider = await BuildFontProviderAsync(html, tempDir);
                     var converterProperties = new ConverterProperties();
                     converterProperties.SetFontProvider(fontProvider);
-                    converterProperties.SetCreateAcroForm(true);
+                    converterProperties.SetCreateAcroForm(false);
 
                     var pageDir = Path.GetDirectoryName(filePath);
                     if (!string.IsNullOrWhiteSpace(pageDir) && Directory.Exists(pageDir))
@@ -111,9 +131,8 @@ namespace BookViewer.Services
                         converterProperties.SetBaseUri(new Uri(normalizedDir).AbsoluteUri);
                     }
 
+                    stage = $"page {i + 1}: html2pdf";
                     byte[] pageBytes;
-
-                    // 1. Base HTML -> PDF page
                     using (var ms = new MemoryStream())
                     {
                         using (var writer = new PdfWriter(ms))
@@ -125,66 +144,97 @@ namespace BookViewer.Services
                         pageBytes = ms.ToArray();
                     }
 
-                    // 2. Append SVG overlays, OCG layers, and clickable URI annotations
-                    var pageAnswers = includeAnswers
-                        ? ExtractAnswerPositions(html, pageSize.GetHeight(), pxToPt)
-                        : new AnswerPositions();
-
-                    bool hasSvg = includeAnswers && pageAnswers.Svgs.Count > 0;
-                    bool hasLinks = resourceLinks.Count > 0 || htmlWebLinks.Count > 0;
-                    bool hasLayers = includeStudentAnswers || includeTeacherNotes;
-
-                    if (hasSvg || hasLinks || hasLayers)
+                    renderedPages.Add(new RenderedPageData
                     {
-                        using var readMs = new MemoryStream(pageBytes);
-                        using var writeMs = new MemoryStream();
-                        using var reader = new PdfReader(readMs);
-                        using var writer = new PdfWriter(writeMs);
-                        using var pdf = new PdfDocument(reader, writer, new StampingProperties().UseAppendMode());
+                        PdfBytes = pageBytes,
+                        FilePath = filePath,
+                        Svgs = svgs,
+                        Links = allLinks
+                    });
+                }
 
-                        if (hasLayers)
+                // 2. Merge all pages cleanly into memory first (do not modify pages during merge)
+                OnProgress?.Invoke(this, 90);
+                byte[] mergedBytes;
+                var pageStartNumbers = new List<int>(renderedPages.Count);
+
+                using (var mergedMs = new MemoryStream())
+                {
+                    using (var writer = new PdfWriter(mergedMs))
+                    using (var mergedPdf = new PdfDocument(writer))
+                    {
+                        var merger = new PdfMerger(mergedPdf);
+
+                        for (int i = 0; i < renderedPages.Count; i++)
                         {
-                            ConfigureOptionalContentLayers(pdf, includeStudentAnswers, includeTeacherNotes);
-                        }
+                            stage = $"merge page {i + 1}";
+                            int startPage = mergedPdf.GetNumberOfPages() + 1;
+                            pageStartNumbers.Add(startPage);
 
-                        if (hasSvg)
-                        {
-                            DrawSvgOverlays(pdf, pageAnswers.Svgs);
+                            using var ms = new MemoryStream(renderedPages[i].PdfBytes);
+                            using var reader = new PdfReader(ms);
+                            using var sourcePdf = new PdfDocument(reader);
+                            int srcPages = sourcePdf.GetNumberOfPages();
+                            if (srcPages > 0)
+                            {
+                                merger.Merge(sourcePdf, 1, srcPages);
+                            }
                         }
+                    }
+                    mergedBytes = mergedMs.ToArray();
+                }
 
-                        if (hasLinks)
-                        {
-                            AddLinkAnnotations(pdf, resourceLinks, htmlWebLinks);
-                        }
-
-                        pageBytes = writeMs.ToArray();
+                // 3. Re-open merged PDF in stamping mode (pages are unflushed) to add layers, links, and bookmarks
+                OnProgress?.Invoke(this, 95);
+                stage = "stamp interactivity";
+                using (var readMs = new MemoryStream(mergedBytes))
+                using (var reader = new PdfReader(readMs))
+                using (var outWriter = new PdfWriter(outputPath))
+                using (var stampedPdf = new PdfDocument(reader, outWriter))
+                {
+                    PdfLayer? answerLayer = null;
+                    if (includeAnswers && renderedPages.Any(p => p.Svgs.Count > 0))
+                    {
+                        stage = "create answer layer";
+                        answerLayer = new PdfLayer("Answers", stampedPdf);
+                        answerLayer.SetOn(true);
                     }
 
-                    pdfStreams.Add(pageBytes);
+                    int totalMerged = stampedPdf.GetNumberOfPages();
+                    for (int i = 0; i < renderedPages.Count; i++)
+                    {
+                        int pageNum = pageStartNumbers[i];
+                        if (pageNum < 1 || pageNum > totalMerged) continue;
+
+                        var page = stampedPdf.GetPage(pageNum);
+                        if (page == null) continue;
+
+                        if (includeAnswers && renderedPages[i].Svgs.Count > 0)
+                        {
+                            stage = $"draw svgs page {pageNum}";
+                            DrawSvgOverlaysOnPage(stampedPdf, page, renderedPages[i].Svgs, answerLayer);
+                        }
+
+                        if (renderedPages[i].Links.Count > 0)
+                        {
+                            stage = $"add links page {pageNum}";
+                            AddLinkAnnotationsToPage(page, renderedPages[i].Links);
+                        }
+                    }
+
+                    stage = "add bookmarks";
+                    AddBookmarks(stampedPdf, renderedPages, pageStartNumbers);
                 }
 
                 OnProgress?.Invoke(this, 100);
-
-                using (var writer = new PdfWriter(outputPath))
-                using (var mergedPdf = new PdfDocument(writer))
-                {
-                    var merger = new PdfMerger(mergedPdf);
-                    foreach (var pdfBytes in pdfStreams)
-                    {
-                        using var ms = new MemoryStream(pdfBytes);
-                        using var reader = new PdfReader(ms);
-                        using var sourcePdf = new PdfDocument(reader);
-                        merger.Merge(sourcePdf, 1, sourcePdf.GetNumberOfPages());
-                    }
-
-                    AddBookmarksFromPageFiles(mergedPdf, pageFiles);
-                }
-
                 OnComplete?.Invoke(this, outputPath);
             }
             catch (Exception ex)
             {
-                OnError?.Invoke(this, ex.Message);
+                var topFrame = ex.StackTrace?
+                    .Split('\n', StringSplitOptions.RemoveEmptyEntries)
+                    .FirstOrDefault()?.Trim() ?? "";
+                OnError?.Invoke(this, $"[{stage}] {ex.GetType().Name}: {ex.Message}\n{topFrame}");
             }
             finally
             {
@@ -336,16 +386,10 @@ namespace BookViewer.Services
             return links;
         }
 
-        private static void AddLinkAnnotations(
-            PdfDocument pdf,
-            List<ResourceLinkSpec> resourceLinks,
-            List<ResourceLinkSpec> htmlWebLinks)
+        private static void AddLinkAnnotationsToPage(PdfPage page, List<ResourceLinkSpec> links)
         {
-            if (pdf.GetNumberOfPages() == 0) return;
-            var page = pdf.GetPage(1);
-
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var link in resourceLinks.Concat(htmlWebLinks))
+            foreach (var link in links)
             {
                 if (!IsOpenableWebUrl(link.Url)) continue;
 
@@ -365,54 +409,34 @@ namespace BookViewer.Services
             }
         }
 
-        private static void ConfigureOptionalContentLayers(
-            PdfDocument pdf,
-            bool includeStudentAnswers,
-            bool includeTeacherNotes)
+        private static void AddBookmarks(
+            PdfDocument stampedPdf,
+            List<RenderedPageData> renderedPages,
+            List<int> pageStartNumbers)
         {
-            var layers = new List<PdfLayer>();
-
-            if (includeStudentAnswers)
+            try
             {
-                var studentLayer = new PdfLayer("Student Answers", pdf);
-                studentLayer.SetOn(true);
-                layers.Add(studentLayer);
+                var rootOutline = stampedPdf.GetOutlines(false);
+                if (rootOutline == null) return;
+
+                int totalMerged = stampedPdf.GetNumberOfPages();
+                for (int i = 0; i < renderedPages.Count; i++)
+                {
+                    int pageNum = pageStartNumbers[i];
+                    if (pageNum < 1 || pageNum > totalMerged) continue;
+
+                    var file = renderedPages[i].FilePath ?? "";
+                    var section = Path.GetFileName(Path.GetDirectoryName(file) ?? "");
+                    var step = Path.GetFileNameWithoutExtension(file);
+                    var title = string.IsNullOrWhiteSpace(section) ? step : $"{section} - {step}";
+                    if (string.IsNullOrWhiteSpace(title)) title = $"Page {pageNum}";
+
+                    var outline = rootOutline.AddOutline(title);
+                    outline.AddDestination(
+                        PdfExplicitDestination.CreateFit(stampedPdf.GetPage(pageNum)));
+                }
             }
-
-            if (includeTeacherNotes)
-            {
-                var teacherLayer = new PdfLayer("Teacher Notes", pdf);
-                teacherLayer.SetOn(true);
-                layers.Add(teacherLayer);
-            }
-
-            if (layers.Count > 0)
-            {
-                pdf.GetCatalog().GetOCProperties(true);
-            }
-        }
-
-        private static void AddBookmarksFromPageFiles(PdfDocument mergedPdf, IReadOnlyList<string>? pageFiles)
-        {
-            if (pageFiles == null || pageFiles.Count == 0) return;
-
-            var rootOutline = mergedPdf.GetOutlines(true);
-            if (rootOutline == null) return;
-
-            int max = Math.Min(mergedPdf.GetNumberOfPages(), pageFiles.Count);
-
-            for (int i = 0; i < max; i++)
-            {
-                var file = pageFiles[i] ?? "";
-                var section = Path.GetFileName(Path.GetDirectoryName(file) ?? "");
-                var step = Path.GetFileNameWithoutExtension(file);
-                var title = string.IsNullOrWhiteSpace(section) ? step : $"{section} - {step}";
-                if (string.IsNullOrWhiteSpace(title)) title = $"Page {i + 1}";
-
-                var outline = rootOutline.AddOutline(title);
-                outline.AddDestination(
-                    PdfExplicitDestination.CreateFit(mergedPdf.GetPage(i + 1)));
-            }
+            catch { }
         }
 
         private static bool IsOpenableWebUrl(string url)
@@ -425,9 +449,16 @@ namespace BookViewer.Services
         private static string DecodeUrl(string raw)
         {
             if (string.IsNullOrEmpty(raw)) return "";
-            var s = Regex.Replace(raw, @"%u([0-9A-Fa-f]{4})",
-                m => ((char)Convert.ToInt32(m.Groups[1].Value, 16)).ToString());
-            return Uri.UnescapeDataString(Uri.UnescapeDataString(s)).Trim();
+            try
+            {
+                var s = Regex.Replace(raw, @"%u([0-9A-Fa-f]{4})",
+                    m => ((char)Convert.ToInt32(m.Groups[1].Value, 16)).ToString());
+                return Uri.UnescapeDataString(Uri.UnescapeDataString(s)).Trim();
+            }
+            catch
+            {
+                return raw.Trim();
+            }
         }
 
         private static string FirstNonEmpty(XmlNode item, params string[] names)
@@ -650,13 +681,18 @@ namespace BookViewer.Services
 
         private static string F(float v) => v.ToString("0.###", CultureInfo.InvariantCulture);
 
-        private void DrawSvgOverlays(PdfDocument pdf, List<SvgOverlay> svgs)
+        private void DrawSvgOverlaysOnPage(PdfDocument pdf, PdfPage pdfPage, List<SvgOverlay> svgs, PdfLayer? layer)
         {
-            if (pdf.GetNumberOfPages() == 0 || svgs.Count == 0) return;
-            var pdfPage = pdf.GetPage(1);
+            if (svgs.Count == 0) return;
             var bookRed = new DeviceRgb(228, 4, 119);
+            var resources = pdfPage.GetResources() ?? new PdfResources();
 
-            var canvas = new PdfCanvas(pdfPage.NewContentStreamAfter(), pdfPage.GetResources(), pdf);
+            var canvas = new PdfCanvas(pdfPage.NewContentStreamAfter(), resources, pdf);
+            if (layer != null)
+            {
+                canvas.BeginLayer(layer);
+            }
+
             canvas.SetStrokeColor(bookRed);
             canvas.SetLineWidth(1.0f);
 
@@ -664,6 +700,11 @@ namespace BookViewer.Services
             {
                 DrawSvgPath(canvas, shape);
                 canvas.Stroke();
+            }
+
+            if (layer != null)
+            {
+                canvas.EndLayer();
             }
 
             canvas.Release();
