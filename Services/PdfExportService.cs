@@ -48,12 +48,23 @@ namespace BookViewer.Services
             public float Height { get; set; } = 28f;
         }
 
+        private sealed class InternalJumpSpec
+        {
+            public int TargetPageIndex { get; set; } = -1;
+            public string Description { get; set; } = "";
+            public float X { get; set; }
+            public float Y { get; set; }
+            public float Width { get; set; } = 28f;
+            public float Height { get; set; } = 28f;
+        }
+
         private sealed class RenderedPageData
         {
             public byte[] PdfBytes { get; set; } = Array.Empty<byte>();
             public string FilePath { get; set; } = "";
             public List<SvgOverlay> Svgs { get; set; } = new();
-            public List<ResourceLinkSpec> Links { get; set; } = new();
+            public List<ResourceLinkSpec> WebLinks { get; set; } = new();
+            public List<InternalJumpSpec> InternalJumps { get; set; } = new();
         }
 
         public async Task ExportBookAsPdfAsync(
@@ -62,17 +73,29 @@ namespace BookViewer.Services
             bool includeTeacherNotes,
             bool includeStudentAnswers)
         {
-            var tempDir = Path.Combine(Path.GetTempPath(), "BookViewerPdfExport");
+            var tempDir = Path.Combine(Path.GetTempPath(), "BookViewerPdfExport_" + Guid.NewGuid().ToString("N"));
             string stage = "init";
             _extractedFontPath = null;
 
             try
             {
-                var pageFiles = _bookService?.PageFiles;
+                if (_bookService == null)
+                {
+                    OnError?.Invoke(this, "BookService is not initialized.");
+                    return;
+                }
+
+                var pageFiles = _bookService.PageFiles;
                 var totalPages = pageFiles?.Count ?? 0;
                 if (totalPages == 0 || pageFiles == null)
                 {
-                    OnError?.Invoke(this, "No pages to export");
+                    OnError?.Invoke(this, "No pages to export.");
+                    return;
+                }
+
+                if (string.IsNullOrWhiteSpace(outputPath))
+                {
+                    OnError?.Invoke(this, "Invalid output path.");
                     return;
                 }
 
@@ -80,10 +103,6 @@ namespace BookViewer.Services
                 if (!string.IsNullOrWhiteSpace(outDir))
                     Directory.CreateDirectory(outDir);
 
-                if (Directory.Exists(tempDir))
-                {
-                    try { Directory.Delete(tempDir, true); } catch { }
-                }
                 Directory.CreateDirectory(tempDir);
 
                 const float pxToPt = 0.75f;
@@ -96,8 +115,10 @@ namespace BookViewer.Services
                     OnProgress?.Invoke(this, (int)((i / (double)totalPages) * 85));
 
                     var filePath = pageFiles[i];
+                    if (string.IsNullOrWhiteSpace(filePath))
+                        continue;
 
-                    string html = await _bookService!.BuildPageHtmlForRenderAsync(
+                    string html = await _bookService.BuildPageHtmlForRenderAsync(
                         filePath, includeAnswers, includeTeacherNotes, includeStudentAnswers) ?? "";
 
                     var (htmlWidthPx, htmlHeightPx) = ExtractPageDimensions(html);
@@ -106,7 +127,8 @@ namespace BookViewer.Services
                     stage = $"page {i + 1}: extract links";
                     var resourceLinks = await ExtractResourceLinksAsync(filePath, html, pageSize.GetHeight(), pxToPt);
                     var htmlWebLinks = ExtractHtmlWebLinks(html, pageSize.GetHeight(), pxToPt);
-                    var allLinks = resourceLinks.Concat(htmlWebLinks).ToList();
+                    var allWebLinks = resourceLinks.Concat(htmlWebLinks).ToList();
+                    var internalJumps = ExtractInternalSplitPaneJumps(html, pageSize.GetHeight(), pxToPt);
 
                     stage = $"page {i + 1}: extract svgs";
                     var svgs = includeAnswers
@@ -116,7 +138,7 @@ namespace BookViewer.Services
                     stage = $"page {i + 1}: prepare html";
                     html = InjectPdfCss(html, htmlWidthPx, htmlHeightPx, pxToPt, includeTeacherNotes, includeStudentAnswers);
                     html = await ExtractBase64ImagesAsync(html, tempDir, i);
-                    html = SanitizeUrisForAndroid(html);
+                    html = SanitizeUris(html);
 
                     var fontProvider = await BuildFontProviderAsync(html, tempDir);
                     var converterProperties = new ConverterProperties();
@@ -149,11 +171,18 @@ namespace BookViewer.Services
                         PdfBytes = pageBytes,
                         FilePath = filePath,
                         Svgs = svgs,
-                        Links = allLinks
+                        WebLinks = allWebLinks,
+                        InternalJumps = internalJumps
                     });
                 }
 
-                // 2. Merge all pages cleanly into memory first (do not modify pages during merge)
+                if (renderedPages.Count == 0)
+                {
+                    OnError?.Invoke(this, "No valid pages were rendered.");
+                    return;
+                }
+
+                // 2. Merge all pages cleanly into memory first (PdfMerger flushes pages as it writes)
                 OnProgress?.Invoke(this, 90);
                 byte[] mergedBytes;
                 var pageStartNumbers = new List<int>(renderedPages.Count);
@@ -184,7 +213,8 @@ namespace BookViewer.Services
                     mergedBytes = mergedMs.ToArray();
                 }
 
-                // 3. Re-open merged PDF in stamping mode (pages are unflushed) to add layers, links, and bookmarks
+                // 3. Re-open merged PDF in stamping mode (all pages stay live & unflushed)
+                //    to add toggleable OCG layers, clickable website links, internal jumps, and bookmarks.
                 OnProgress?.Invoke(this, 95);
                 stage = "stamp interactivity";
                 using (var readMs = new MemoryStream(mergedBytes))
@@ -196,8 +226,15 @@ namespace BookViewer.Services
                     if (includeAnswers && renderedPages.Any(p => p.Svgs.Count > 0))
                     {
                         stage = "create answer layer";
-                        answerLayer = new PdfLayer("Answers", stampedPdf);
-                        answerLayer.SetOn(true);
+                        try
+                        {
+                            answerLayer = new PdfLayer("Answers", stampedPdf);
+                            answerLayer.SetOn(true);
+                        }
+                        catch
+                        {
+                            answerLayer = null;
+                        }
                     }
 
                     int totalMerged = stampedPdf.GetNumberOfPages();
@@ -215,10 +252,16 @@ namespace BookViewer.Services
                             DrawSvgOverlaysOnPage(stampedPdf, page, renderedPages[i].Svgs, answerLayer);
                         }
 
-                        if (renderedPages[i].Links.Count > 0)
+                        if (renderedPages[i].WebLinks.Count > 0)
                         {
-                            stage = $"add links page {pageNum}";
-                            AddLinkAnnotationsToPage(page, renderedPages[i].Links);
+                            stage = $"add web links page {pageNum}";
+                            AddWebLinkAnnotationsToPage(page, renderedPages[i].WebLinks);
+                        }
+
+                        if (renderedPages[i].InternalJumps.Count > 0)
+                        {
+                            stage = $"add internal jumps page {pageNum}";
+                            AddInternalJumpAnnotationsToPage(stampedPdf, page, renderedPages[i].InternalJumps, pageStartNumbers);
                         }
                     }
 
@@ -284,7 +327,7 @@ namespace BookViewer.Services
 
                                     if (string.IsNullOrWhiteSpace(url)) continue;
 
-                                    url = DecodeUrl(url);
+                                    url = NormalizeWebUrl(DecodeUrl(url));
                                     if (!IsOpenableWebUrl(url)) continue;
 
                                     var xStr = item.SelectSingleNode("x")?.InnerText ?? "";
@@ -322,7 +365,7 @@ namespace BookViewer.Services
                 var urlMatch = Regex.Match(tag, @"\bdata-url=['""]([^'""]+)['""]", RegexOptions.IgnoreCase);
                 if (!urlMatch.Success) continue;
 
-                var url = System.Net.WebUtility.HtmlDecode(urlMatch.Groups[1].Value);
+                var url = NormalizeWebUrl(System.Net.WebUtility.HtmlDecode(urlMatch.Groups[1].Value));
                 if (!IsOpenableWebUrl(url)) continue;
 
                 float leftPx = 0f, topPx = 0f;
@@ -353,12 +396,12 @@ namespace BookViewer.Services
             var links = new List<ResourceLinkSpec>();
             var anchorMatches = Regex.Matches(
                 html,
-                @"<a\b[^>]*\bhref=['""](https?://[^'""]+)['""][^>]*style=['""]([^'""]*)['""][^>]*>",
+                @"<a\b[^>]*\bhref=['""]((?:https?://|www\.)[^'""]+)['""][^>]*style=['""]([^'""]*)['""][^>]*>",
                 RegexOptions.IgnoreCase);
 
             foreach (Match m in anchorMatches)
             {
-                var url = System.Net.WebUtility.HtmlDecode(m.Groups[1].Value);
+                var url = NormalizeWebUrl(System.Net.WebUtility.HtmlDecode(m.Groups[1].Value));
                 if (!IsOpenableWebUrl(url)) continue;
 
                 var style = m.Groups[2].Value;
@@ -386,7 +429,60 @@ namespace BookViewer.Services
             return links;
         }
 
-        private static void AddLinkAnnotationsToPage(PdfPage page, List<ResourceLinkSpec> links)
+        private List<InternalJumpSpec> ExtractInternalSplitPaneJumps(string html, float pageHeightPt, float pxToPt)
+        {
+            var jumps = new List<InternalJumpSpec>();
+            try
+            {
+                var paneRegex = new Regex(
+                    @"<splitpane\b(?<attrs>[^>]*)>(?<inner>[\s\S]*?)</splitpane>",
+                    RegexOptions.IgnoreCase);
+
+                foreach (Match m in paneRegex.Matches(html))
+                {
+                    string attrs = m.Groups["attrs"].Value;
+                    string inner = m.Groups["inner"].Value;
+
+                    var sectionMatch = Regex.Match(inner, @"BY_SplitPaneSection(?:Num)?[^>]*>([^<]+)<", RegexOptions.IgnoreCase);
+                    var stepMatch = Regex.Match(inner, @"BY_SplitPane(?:Step|Page)(?:Num)?[^>]*>(\d+)<", RegexOptions.IgnoreCase);
+                    if (!stepMatch.Success) continue;
+
+                    if (!int.TryParse(stepMatch.Groups[1].Value.Trim(), out int stepNum)) continue;
+                    string section = sectionMatch.Success ? sectionMatch.Groups[1].Value.Trim() : "";
+
+                    int targetIdx = _bookService.FindPageIndex(section, stepNum);
+                    if (targetIdx < 0) continue;
+
+                    float leftPx = 0f, topPx = 0f, wPx = 32f, hPx = 32f;
+                    var imgMatch = Regex.Match(inner, @"<img\b[^>]*style=['""]([^'""]*)['""]", RegexOptions.IgnoreCase);
+                    string styleSource = imgMatch.Success ? imgMatch.Groups[1].Value : attrs;
+
+                    if (Regex.Match(styleSource, @"\bleft\s*:\s*(-?[\d\.]+)px", RegexOptions.IgnoreCase) is { Success: true } l)
+                        TryParseFloat(l.Groups[1].Value, out leftPx);
+                    if (Regex.Match(styleSource, @"\btop\s*:\s*(-?[\d\.]+)px", RegexOptions.IgnoreCase) is { Success: true } t)
+                        TryParseFloat(t.Groups[1].Value, out topPx);
+                    if (Regex.Match(styleSource, @"\bwidth\s*:\s*([\d\.]+)px", RegexOptions.IgnoreCase) is { Success: true } w)
+                        TryParseFloat(w.Groups[1].Value, out wPx);
+                    if (Regex.Match(styleSource, @"\bheight\s*:\s*([\d\.]+)px", RegexOptions.IgnoreCase) is { Success: true } h)
+                        TryParseFloat(h.Groups[1].Value, out hPx);
+
+                    jumps.Add(new InternalJumpSpec
+                    {
+                        TargetPageIndex = targetIdx,
+                        Description = $"Go to step {stepNum}",
+                        X = leftPx * pxToPt,
+                        Y = pageHeightPt - ((topPx + hPx) * pxToPt),
+                        Width = Math.Max(16f, wPx * pxToPt),
+                        Height = Math.Max(16f, hPx * pxToPt)
+                    });
+                }
+            }
+            catch { }
+
+            return jumps;
+        }
+
+        private static void AddWebLinkAnnotationsToPage(PdfPage page, List<ResourceLinkSpec> links)
         {
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var link in links)
@@ -409,6 +505,35 @@ namespace BookViewer.Services
             }
         }
 
+        private static void AddInternalJumpAnnotationsToPage(
+            PdfDocument stampedPdf,
+            PdfPage page,
+            List<InternalJumpSpec> jumps,
+            List<int> pageStartNumbers)
+        {
+            int totalMerged = stampedPdf.GetNumberOfPages();
+            foreach (var jump in jumps)
+            {
+                if (jump.TargetPageIndex < 0 || jump.TargetPageIndex >= pageStartNumbers.Count) continue;
+                int targetPdfPageNum = pageStartNumbers[jump.TargetPageIndex];
+                if (targetPdfPageNum < 1 || targetPdfPageNum > totalMerged) continue;
+
+                var targetPage = stampedPdf.GetPage(targetPdfPageNum);
+                if (targetPage == null) continue;
+
+                var rect = new Rectangle(jump.X, jump.Y, jump.Width, jump.Height);
+                var annot = new PdfLinkAnnotation(rect);
+                annot.SetAction(PdfAction.CreateGoTo(PdfExplicitDestination.CreateFit(targetPage)));
+                annot.SetHighlightMode(PdfAnnotation.HIGHLIGHT_INVERT);
+                annot.SetBorder(new PdfArray(new float[] { 0, 0, 0 }));
+                if (!string.IsNullOrWhiteSpace(jump.Description))
+                {
+                    annot.SetContents(jump.Description);
+                }
+                page.AddAnnotation(annot);
+            }
+        }
+
         private static void AddBookmarks(
             PdfDocument stampedPdf,
             List<RenderedPageData> renderedPages,
@@ -425,6 +550,9 @@ namespace BookViewer.Services
                     int pageNum = pageStartNumbers[i];
                     if (pageNum < 1 || pageNum > totalMerged) continue;
 
+                    var targetPage = stampedPdf.GetPage(pageNum);
+                    if (targetPage == null) continue;
+
                     var file = renderedPages[i].FilePath ?? "";
                     var section = Path.GetFileName(Path.GetDirectoryName(file) ?? "");
                     var step = Path.GetFileNameWithoutExtension(file);
@@ -432,11 +560,19 @@ namespace BookViewer.Services
                     if (string.IsNullOrWhiteSpace(title)) title = $"Page {pageNum}";
 
                     var outline = rootOutline.AddOutline(title);
-                    outline.AddDestination(
-                        PdfExplicitDestination.CreateFit(stampedPdf.GetPage(pageNum)));
+                    outline.AddDestination(PdfExplicitDestination.CreateFit(targetPage));
                 }
             }
             catch { }
+        }
+
+        private static string NormalizeWebUrl(string url)
+        {
+            if (string.IsNullOrWhiteSpace(url)) return "";
+            var trimmed = url.Trim();
+            if (trimmed.StartsWith("www.", StringComparison.OrdinalIgnoreCase))
+                return "https://" + trimmed;
+            return trimmed;
         }
 
         private static bool IsOpenableWebUrl(string url)
@@ -492,7 +628,7 @@ namespace BookViewer.Services
             return (widthPx, heightPx);
         }
 
-        private static string SanitizeUrisForAndroid(string html)
+        private static string SanitizeUris(string html)
         {
             html = Regex.Replace(
                 html,
@@ -1113,3 +1249,4 @@ namespace BookViewer.Services
         }
     }
 }
+```[cite: 8]
