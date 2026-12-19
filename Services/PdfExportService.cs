@@ -1249,4 +1249,3 @@ namespace BookViewer.Services
         }
     }
 }
-```[cite: 8]
