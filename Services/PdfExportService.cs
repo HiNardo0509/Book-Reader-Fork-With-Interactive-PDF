@@ -58,12 +58,17 @@ namespace BookViewer.Services
 
             try
             {
-                var totalPages = _bookService.PageFiles.Count;
-                if (totalPages == 0)
+                var pageFiles = _bookService.PageFiles;
+                var totalPages = pageFiles?.Count ?? 0;
+                if (totalPages == 0 || pageFiles == null)
                 {
                     OnError?.Invoke(this, "No pages to export");
                     return;
                 }
+
+                var outDir = Path.GetDirectoryName(outputPath);
+                if (!string.IsNullOrWhiteSpace(outDir))
+                    Directory.CreateDirectory(outDir);
 
                 if (Directory.Exists(tempDir))
                 {
@@ -78,10 +83,10 @@ namespace BookViewer.Services
                 {
                     OnProgress?.Invoke(this, (int)((i / (double)totalPages) * 100));
 
-                    var filePath = _bookService.PageFiles[i];
+                    var filePath = pageFiles[i];
 
                     string html = await _bookService.BuildPageHtmlForRenderAsync(
-                        filePath, includeAnswers, includeTeacherNotes, includeStudentAnswers);
+                        filePath, includeAnswers, includeTeacherNotes, includeStudentAnswers) ?? "";
 
                     var (htmlWidthPx, htmlHeightPx) = ExtractPageDimensions(html);
                     var pageSize = new PageSize(htmlWidthPx * pxToPt, htmlHeightPx * pxToPt);
@@ -172,7 +177,7 @@ namespace BookViewer.Services
                         merger.Merge(sourcePdf, 1, sourcePdf.GetNumberOfPages());
                     }
 
-                    AddBookmarksFromPageFiles(mergedPdf, _bookService.PageFiles);
+                    AddBookmarksFromPageFiles(mergedPdf, pageFiles);
                 }
 
                 OnComplete?.Invoke(this, outputPath);
@@ -207,43 +212,49 @@ namespace BookViewer.Services
                 try
                 {
                     var raw = await File.ReadAllTextAsync(dataXmlPath);
-                    var doc = new XmlDocument();
-                    doc.LoadXml(raw);
-
-                    var items = doc.SelectNodes("//links/array/item") ?? doc.SelectNodes("//links//item");
-                    if (items != null)
+                    if (!string.IsNullOrWhiteSpace(raw))
                     {
-                        foreach (XmlNode item in items)
+                        var doc = new XmlDocument();
+                        doc.LoadXml(raw);
+
+                        if (doc.DocumentElement != null)
                         {
-                            var url = FirstNonEmpty(item,
-                                "teacherwebpath", "studentwebpath",
-                                "teacheriospath", "studentiospath",
-                                "teacherandroidpath", "studentandroidpath",
-                                "teacherpcpath", "studentpcpath",
-                                "teachermacpath", "studentmacpath",
-                                "path");
-
-                            if (string.IsNullOrWhiteSpace(url)) continue;
-
-                            url = DecodeUrl(url);
-                            if (!IsOpenableWebUrl(url)) continue;
-
-                            var xStr = item.SelectSingleNode("x")?.InnerText ?? "";
-                            var yStr = item.SelectSingleNode("y")?.InnerText ?? "";
-                            if (!TryParseFloat(xStr, out float xPx) || !TryParseFloat(yStr, out float yPx))
-                                continue;
-
-                            var desc = DecodeUrl(item.SelectSingleNode("desc")?.InnerText ?? "");
-
-                            links.Add(new ResourceLinkSpec
+                            var items = doc.SelectNodes("//links/array/item") ?? doc.SelectNodes("//links//item");
+                            if (items != null)
                             {
-                                Url = url,
-                                Description = desc,
-                                X = xPx * pxToPt,
-                                Y = pageHeightPt - ((yPx + 28f) * pxToPt),
-                                Width = 28f * pxToPt,
-                                Height = 28f * pxToPt
-                            });
+                                foreach (XmlNode item in items)
+                                {
+                                    var url = FirstNonEmpty(item,
+                                        "teacherwebpath", "studentwebpath",
+                                        "teacheriospath", "studentiospath",
+                                        "teacherandroidpath", "studentandroidpath",
+                                        "teacherpcpath", "studentpcpath",
+                                        "teachermacpath", "studentmacpath",
+                                        "path");
+
+                                    if (string.IsNullOrWhiteSpace(url)) continue;
+
+                                    url = DecodeUrl(url);
+                                    if (!IsOpenableWebUrl(url)) continue;
+
+                                    var xStr = item.SelectSingleNode("x")?.InnerText ?? "";
+                                    var yStr = item.SelectSingleNode("y")?.InnerText ?? "";
+                                    if (!TryParseFloat(xStr, out float xPx) || !TryParseFloat(yStr, out float yPx))
+                                        continue;
+
+                                    var desc = DecodeUrl(item.SelectSingleNode("desc")?.InnerText ?? "");
+
+                                    links.Add(new ResourceLinkSpec
+                                    {
+                                        Url = url,
+                                        Description = desc,
+                                        X = xPx * pxToPt,
+                                        Y = pageHeightPt - ((yPx + 28f) * pxToPt),
+                                        Width = 28f * pxToPt,
+                                        Height = 28f * pxToPt
+                                    });
+                                }
+                            }
                         }
                     }
                 }
@@ -381,16 +392,22 @@ namespace BookViewer.Services
             }
         }
 
-        private static void AddBookmarksFromPageFiles(PdfDocument mergedPdf, IReadOnlyList<string> pageFiles)
+        private static void AddBookmarksFromPageFiles(PdfDocument mergedPdf, IReadOnlyList<string>? pageFiles)
         {
-            var rootOutline = mergedPdf.GetOutlines(false);
+            if (pageFiles == null || pageFiles.Count == 0) return;
+
+            var rootOutline = mergedPdf.GetOutlines(true);
+            if (rootOutline == null) return;
+
             int max = Math.Min(mergedPdf.GetNumberOfPages(), pageFiles.Count);
 
             for (int i = 0; i < max; i++)
             {
-                var section = Path.GetFileName(Path.GetDirectoryName(pageFiles[i]) ?? "");
-                var step = Path.GetFileNameWithoutExtension(pageFiles[i]);
+                var file = pageFiles[i] ?? "";
+                var section = Path.GetFileName(Path.GetDirectoryName(file) ?? "");
+                var step = Path.GetFileNameWithoutExtension(file);
                 var title = string.IsNullOrWhiteSpace(section) ? step : $"{section} - {step}";
+                if (string.IsNullOrWhiteSpace(title)) title = $"Page {i + 1}";
 
                 var outline = rootOutline.AddOutline(title);
                 outline.AddDestination(
